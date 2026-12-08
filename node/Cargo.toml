@@ -4,3 +4,6 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+clap = { version = "4.6.5", features = ["derive"] }
+lib = { version = "0.1.0", path = "../lib" }
+tokio = { version = "1.53.1", features = ["full"] }

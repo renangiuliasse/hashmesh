@@ -15,14 +15,18 @@ use rkyv::{
     util::AlignedVec,
 };
 use std::{
-    fmt::Debug,
+    fmt::{self, Debug, Display},
     io::{Error, ErrorKind::InvalidData},
+    str::FromStr,
 };
 
 use crate::{client::ClientMessage, node::NodeMessage};
 
 pub mod client;
+pub mod crypto;
 pub mod node;
+pub mod payload;
+pub mod session;
 
 #[derive(Archive, Serialize, Deserialize, Debug, PartialEq)]
 #[rkyv(compare(PartialEq), derive(Debug))]
@@ -38,17 +42,51 @@ pub enum ClientPossibleArchitecture {
     Shout,
     Neighbour,
 }
+impl ClientPossibleArchitecture {
+    /// The Node architecture that serves this client architecture, if any.
+    /// P2P and WorstFlood are Nodeless, so no Node can serve them.
+    pub fn to_node(self) -> Option<NodePossibleArchitecture> {
+        match self {
+            Self::Shout => Some(NodePossibleArchitecture::Shout),
+            Self::Neighbour => Some(NodePossibleArchitecture::Neighbour),
+            Self::P2P | Self::WorstFlood => None,
+        }
+    }
+}
 #[derive(Archive, Serialize, Deserialize, Debug, PartialEq, Clone, Copy)]
 #[rkyv(compare(PartialEq), derive(Debug))]
 pub enum NodePossibleArchitecture {
     Shout,
     Neighbour,
 }
+impl Display for NodePossibleArchitecture {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Shout => write!(f, "shout"),
+            Self::Neighbour => write!(f, "neighbour"),
+        }
+    }
+}
+impl FromStr for NodePossibleArchitecture {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "shout" => Ok(Self::Shout),
+            "neighbour" => Ok(Self::Neighbour),
+            other => Err(format!(
+                "unknown node architecture '{other}', expected 'shout' or 'neighbour'"
+            )),
+        }
+    }
+}
 
 pub const BUFFER_DEFAULT_SIZE: usize = 4096;
 pub const MAC_SIZE: usize = 64;
 pub const USER_ID_SIZE: usize = 32;
 pub const MESSAGE_MAX_SIZE: usize = 2048;
+/// The value of the `peer` field of a [Ping] sent by (or answered by) a user.
+pub const PING_PEER_USER: &str = "user";
 
 pub fn get_free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
@@ -90,18 +128,40 @@ pub struct Ping {
 }
 
 impl Ping {
-    fn new(peer_type: &str) -> Self {
+    pub fn new(peer_type: &str) -> Self {
         Ping {
             version: SoftwareVersion::project_version(),
             peer: peer_type.to_string(),
         }
     }
+
+    /// A ping coming from (or answered by) a user: `{ version, peer = "user" }`
+    pub fn user() -> Self {
+        Self::new(PING_PEER_USER)
+    }
 }
 
-#[derive(Archive, Serialize, Deserialize, Debug, PartialEq)]
+/// The "reason" of a denial or failure. Peers may also deny by simply saying nothing (closing the connection).
+#[derive(Archive, Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[rkyv(compare(PartialEq), derive(Debug))]
 pub struct DenialReasonMessage {
-    reason: String,
+    pub reason: String,
+}
+impl DenialReasonMessage {
+    pub fn new(reason: impl Into<String>) -> Self {
+        DenialReasonMessage {
+            reason: reason.into(),
+        }
+    }
+
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
+}
+impl Display for DenialReasonMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.reason)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Archive)]
@@ -116,8 +176,9 @@ impl Message {
     }
 
     pub fn deserialize(bytes: &[u8]) -> Result<Message, Error> {
+        let bytes = aligned(bytes);
         let access_result: Result<&ArchivedMessage, rancor::Error> =
-            access::<Archived<Message>, rancor::Error>(bytes);
+            access::<Archived<Message>, rancor::Error>(&bytes);
         if access_result.is_err() {
             return Err(Error::new(InvalidData, "Could not access Message"));
         }
@@ -133,6 +194,14 @@ impl Message {
 
         Ok(deserialize.unwrap())
     }
+}
+
+/// Copies `bytes` into an aligned buffer. rkyv needs aligned memory to access archived data, and
+/// a slice taken from a network buffer gives no such guarantee.
+pub fn aligned(bytes: &[u8]) -> AlignedVec {
+    let mut vec = AlignedVec::with_capacity(bytes.len());
+    vec.extend_from_slice(bytes);
+    vec
 }
 
 /// Fixes byte array to length "size" and fills missing bytes
