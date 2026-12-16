@@ -61,6 +61,12 @@ pub struct Workspace {
     pub sheet: Option<Sheet>,
     pub id_sheet: Option<IdSheet>,
     pub composer_error: Option<String>,
+    /// Keeps the chat pinned to the newest message.
+    pub auto_scroll: bool,
+    pub chat_scroll: gpui_kit::ScrollHandle,
+    /// Height of the details pane, changed by dragging the splitter.
+    pub details_h: f32,
+    pub resizing: bool,
     pub search: Entity<InputState>,
     pub composer: Entity<InputState>,
     pub dest: Entity<InputState>,
@@ -115,6 +121,10 @@ impl Workspace {
             sheet: None,
             id_sheet: None,
             composer_error: None,
+            auto_scroll: true,
+            chat_scroll: gpui_kit::ScrollHandle::new(),
+            details_h: 300.,
+            resizing: false,
             search,
             composer,
             dest,
@@ -244,6 +254,10 @@ impl Workspace {
             Event::Incoming(id, bubble) => {
                 if let Some(conn) = self.conn_mut(id) {
                     conn.received += 1;
+                    let mut bubble = bubble;
+                    if bubble.to.is_none() {
+                        bubble.to = Some(conn.me.clone());
+                    }
                     conn.chat.push(bubble);
                 }
             }

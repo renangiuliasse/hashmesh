@@ -1,6 +1,6 @@
 use gpui_kit::{
     Animation, AnimationExt, AnyElement, App, ClickEvent, Context, Div, ElementId, FontWeight,
-    Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement, Render, SharedString,
+    Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, SharedString,
     Stateful, StatefulInteractiveElement, Styled, Window,
     ClipboardItem,
     component::{
@@ -24,7 +24,7 @@ const TOOLBAR_H: f32 = 52.;
 const ROW_H: f32 = 32.;
 
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
             .relative()
@@ -33,6 +33,22 @@ impl Render for Workspace {
             .bg(theme::window())
             .text_color(theme::label())
             .text_size(px(13.))
+            .when(self.resizing, |el| el.cursor_row_resize())
+            .on_mouse_move(cx.listener(|ws, e: &MouseMoveEvent, window, cx| {
+                if ws.resizing {
+                    // everything below the splitter: the details pane and the 26px status bar
+                    let below = window.viewport_size().height - e.position.y - px(26.);
+                    let max = f32::from(window.viewport_size().height) * 0.7;
+                    ws.details_h = f32::from(below).clamp(140., max.max(140.));
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|ws, _: &MouseUpEvent, _, cx| {
+                if ws.resizing {
+                    ws.resizing = false;
+                    cx.notify();
+                }
+            }))
             .child(self.toolbar(cx))
             .child(
                 div()
@@ -47,6 +63,7 @@ impl Render for Workspace {
                             .flex_1()
                             .min_w_0()
                             .child(self.table(cx))
+                            .child(self.splitter(cx))
                             .child(self.details(cx)),
                     ),
             )
@@ -467,6 +484,24 @@ impl Workspace {
             })
     }
 
+    /// The bar between the table and the details; dragging it resizes both.
+    fn splitter(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("splitter")
+            .h(px(6.))
+            .flex_shrink_0()
+            .cursor_row_resize()
+            .bg(if self.resizing { theme::blue() } else { theme::separator() })
+            .hover(|s| s.bg(theme::blue()))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ws, _: &MouseDownEvent, _, cx| {
+                    ws.resizing = true;
+                    cx.notify();
+                }),
+            )
+    }
+
     fn details(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let segmented = div()
             .flex()
@@ -507,14 +542,14 @@ impl Workspace {
             Some(conn) => match self.tab {
                 Tab::Messages => self.messages(conn, cx).into_any_element(),
                 Tab::General => general(conn, &self.current_me()).into_any_element(),
-                Tab::Peers => peers(conn).into_any_element(),
+                Tab::Peers => received(conn).into_any_element(),
                 Tab::Log => log(conn).into_any_element(),
             },
         };
 
         let tab_key = self.tab.label();
         div()
-            .h(px(300.))
+            .h(px(self.details_h))
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -538,7 +573,10 @@ impl Workspace {
     }
 
     fn messages(&self, conn: &Connection, cx: &mut Context<Self>) -> impl IntoElement {
-        let bubbles: Vec<_> = conn.chat.iter().map(bubble).collect();
+        let bubbles: Vec<_> = conn.chat.iter().enumerate().map(|(i, b)| bubble(i, b)).collect();
+        if self.auto_scroll {
+            self.chat_scroll.scroll_to_bottom();
+        }
         let chat: AnyElement = if bubbles.is_empty() {
             div()
                 .flex_1()
@@ -556,6 +594,7 @@ impl Workspace {
                 .id("chat")
                 .flex_1()
                 .overflow_y_scroll()
+                .track_scroll(&self.chat_scroll)
                 .px_4()
                 .py_2()
                 .flex()
@@ -572,6 +611,21 @@ impl Workspace {
             .bg(theme::blue())
             .child(icon(IconName::ArrowUp, gpui_kit::white()))
             .on_click(cx.listener(|ws, _: &ClickEvent, window, cx| ws.send(window, cx)));
+
+        let on = self.auto_scroll;
+        let auto = pressable("auto-scroll")
+            .px_2()
+            .py(px(4.))
+            .rounded_full()
+            .text_size(px(11.))
+            .when(on, |el| el.bg(theme::tint(theme::blue(), 0.18)).text_color(theme::blue()))
+            .when(!on, |el| el.text_color(theme::secondary()))
+            .child(icon(IconName::ArrowDown, if on { theme::blue() } else { theme::tertiary() }))
+            .child("Auto-scroll")
+            .on_click(cx.listener(|ws, _: &ClickEvent, _, cx| {
+                ws.auto_scroll = !ws.auto_scroll;
+                cx.notify();
+            }));
 
         div()
             .flex_1()
@@ -600,6 +654,7 @@ impl Workspace {
                         el.child(div().w(px(220.)).child(Input::new(&self.dest)))
                     })
                     .child(div().flex_1().child(Input::new(&self.composer)))
+                    .child(auto)
                     .child(send),
             )
     }
@@ -939,7 +994,7 @@ fn toggle(on: bool) -> impl IntoElement {
         )
 }
 
-fn bubble(b: &Bubble) -> impl IntoElement {
+fn bubble(index: usize, b: &Bubble) -> impl IntoElement {
     let badge = match (b.mine, b.verified) {
         (true, _) => None,
         (false, true) => Some(("MAC verified", theme::green())),
@@ -969,7 +1024,7 @@ fn bubble(b: &Bubble) -> impl IntoElement {
                 })
                 .when(b.mine, |el| el.text_color(gpui_kit::white()))
                 .child(
-                    pressable(SharedString::from(format!("copy-msg-{}", b.text.len())))
+                    pressable(SharedString::from(format!("copy-msg-{index}")))
                         .child(b.text.clone())
                         .on_click({
                             let text = b.text.clone();
@@ -991,7 +1046,7 @@ fn bubble(b: &Bubble) -> impl IntoElement {
                         short_id(&to)
                     );
                     el.child(
-                        pressable(SharedString::from(format!("copy-to-{to}")))
+                        pressable(SharedString::from(format!("copy-to-{index}")))
                             .child(label)
                             .on_click(move |_, window, cx: &mut App| copy(to.clone(), window, cx)),
                     )
@@ -1101,20 +1156,55 @@ fn general(conn: &Connection, me: &str) -> impl IntoElement {
         })
 }
 
-fn peers(conn: &Connection) -> impl IntoElement {
-    let body: AnyElement = if conn.peers.is_empty() {
-        div()
+/// Messages that reached the user, each with the (cropped) ID it was addressed to.
+fn received(conn: &Connection) -> impl IntoElement {
+    let rows: Vec<_> = conn.chat.iter().filter(|b| !b.mine).collect();
+    if rows.is_empty() {
+        return div()
+            .flex_1()
+            .px_4()
+            .pb_3()
             .text_color(theme::tertiary())
-            .child(match conn.arch {
-                Arch::WorstFlood => "No one has paired with the mesh yet.",
-                Arch::P2P => "In P2P the only peer is whoever is on the other end.",
-                _ => "The node doesn't reveal who else is connected.",
-            })
-            .into_any_element()
-    } else {
-        group("peer", conn.peers.iter().map(|p| ("Peer", p.clone())).collect()).into_any_element()
-    };
-    div().flex_1().px_4().pb_3().child(body)
+            .child("Nothing has reached you yet.")
+            .into_any_element();
+    }
+    div()
+        .id("received")
+        .flex_1()
+        .overflow_y_scroll()
+        .px_4()
+        .pb_3()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .children(rows.into_iter().enumerate().map(|(i, b)| {
+            let text = b.text.clone();
+            let to = b.to.clone().unwrap_or_default();
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    pressable(SharedString::from(format!("copy-rx-{i}")))
+                        .flex_1()
+                        .min_w_0()
+                        .px_1()
+                        .child(div().truncate().child(text.clone()))
+                        .on_click(move |_, window, cx: &mut App| copy(text.clone(), window, cx)),
+                )
+                .when(!to.is_empty(), |el| {
+                    let label = short_id(&to);
+                    el.child(
+                        pressable(SharedString::from(format!("copy-rx-to-{i}")))
+                            .px_1()
+                            .text_size(px(11.))
+                            .text_color(theme::tertiary())
+                            .child(label)
+                            .on_click(move |_, window, cx: &mut App| copy(to.clone(), window, cx)),
+                    )
+                })
+        }))
+        .into_any_element()
 }
 
 fn log(conn: &Connection) -> impl IntoElement {
