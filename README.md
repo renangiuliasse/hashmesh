@@ -84,7 +84,20 @@ The `lib` Rust crate will be compiled as a native library (e.g., `.so`, `.dylib`
 like `flutter_rust_bridge` can simplify this process significantly.
 
 ### Running the Application
-Detailed instructions for running the Flutter application and setting up a local P2P network will be provided as the project develops.
+The `client/` folder holds a desktop client built with [GPUI](https://gpui.rs). It talks to every architecture of the
+library (P2P, WorstFlood, Shout and Neighbour) and is left out of the default workspace members, so `cargo build`
+stays as light as before.
+
+```bash
+cargo run -p node -- -t shout -b 127.0.0.1:7777
+cargo run -p client
+```
+
+Connections can also be opened from the command line: `cargo run -p client -- shout@127.0.0.1:7777 --key secret`.
+Messages carry an HMAC made with the shared key; the client shows whether it matches, but encrypting the text is still
+up to you.
+
+On Linux, GPUI needs the usual X11/Wayland development packages (`libxkbcommon-dev`, `libwayland-dev`, `libvulkan-dev`...).
 
 ## Contributing
 We welcome contributions to HashMesh! Please refer to our `CONTRIBUTING.md` (to be created) for guidelines on how to get involved.

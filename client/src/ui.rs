@@ -1,0 +1,953 @@
+use gpui_kit::{
+    Animation, AnimationExt, AnyElement, App, ClickEvent, Context, Div, ElementId, FontWeight,
+    Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement, Render, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, Window,
+    component::{Icon, IconName, Sizable, TitleBar, input::Input},
+    div,
+    prelude::FluentBuilder,
+    px, relative,
+};
+
+use crate::{
+    app::{Tab, Workspace},
+    model::{Arch, Bubble, Connection, Filter, Status, count},
+    theme::{self, SPRING, spring, tint},
+};
+
+const TOOLBAR_H: f32 = 52.;
+const ROW_H: f32 = 32.;
+
+impl Render for Workspace {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .bg(theme::window())
+            .text_color(theme::label())
+            .text_size(px(13.))
+            .child(self.toolbar(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.sidebar(cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.table(cx))
+                            .child(self.details(cx)),
+                    ),
+            )
+            .child(self.status_bar())
+            .when(self.sheet.is_some(), |el| el.child(self.sheet_view(cx)))
+    }
+}
+
+fn pressable(id: impl Into<ElementId>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .cursor_pointer()
+        .rounded(px(8.))
+        .hover(|s| s.bg(theme::hairline()))
+        .active(|s| s.opacity(0.6))
+}
+
+fn caption(text: impl Into<SharedString>) -> Div {
+    div()
+        .text_size(px(11.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme::tertiary())
+        .child(text.into())
+}
+
+fn dot(color: Hsla) -> Div {
+    div().size(px(8.)).rounded_full().bg(color)
+}
+
+fn icon(name: IconName, color: Hsla) -> Icon {
+    Icon::new(name).small().text_color(color)
+}
+
+impl Workspace {
+    fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let has_selection = self.selected.is_some();
+        let tool = |id: &'static str, name: IconName, label: &'static str, enabled: bool| {
+            pressable(id)
+                .px_2p5()
+                .py_1p5()
+                .when(!enabled, |el| el.opacity(0.35))
+                .child(icon(
+                    name,
+                    if enabled {
+                        theme::blue()
+                    } else {
+                        theme::secondary()
+                    },
+                ))
+                .child(label)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        };
+
+        TitleBar::new()
+            .h(px(TOOLBAR_H))
+            .bg(theme::chrome())
+            .border_b_1()
+            .border_color(theme::separator())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .pl_3()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::BOLD)
+                            .text_size(px(15.))
+                            .mr_3()
+                            .child("HashMesh"),
+                    )
+                    .child(tool("connect", IconName::Plus, "Connect", true).on_click(
+                        cx.listener(|ws, _: &ClickEvent, window, cx| ws.open_sheet(window, cx)),
+                    ))
+                    .child(
+                        tool("ping", IconName::RefreshCw, "Ping", has_selection).on_click(
+                            cx.listener(|ws, _: &ClickEvent, _, cx| {
+                                ws.ping_selected();
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        tool("close", IconName::CircleX, "Disconnect", has_selection).on_click(
+                            cx.listener(|ws, _: &ClickEvent, _, cx| {
+                                ws.close_selected();
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        tool("remove", IconName::Delete, "Remove", has_selection).on_click(
+                            cx.listener(|ws, _: &ClickEvent, _, cx| {
+                                ws.remove_selected();
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .mr_3()
+                    .child(
+                        div()
+                            .w(px(240.))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                Input::new(&self.search)
+                                    .small()
+                                    .prefix(icon(IconName::Search, theme::tertiary())),
+                            ),
+                    )
+                    .child(
+                        pressable("me")
+                            .px_2p5()
+                            .py_1()
+                            .bg(theme::hairline())
+                            .rounded_full()
+                            .child(icon(IconName::User, theme::secondary()))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(theme::secondary())
+                                    .child(short_id(&self.me)),
+                            )
+                            .child(icon(IconName::Copy, theme::tertiary()))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|ws, _: &ClickEvent, _, cx| ws.copy_id(cx))),
+                    ),
+            )
+    }
+
+    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let item = |filter: Filter, label: &str, color: Hsla, cx: &mut Context<Self>| {
+            let active = self.filter == filter;
+            pressable(SharedString::from(format!("filter-{label}")))
+                .h(px(28.))
+                .px_2()
+                .rounded(px(7.))
+                .when(active, |el| el.bg(tint(theme::blue(), 0.28)))
+                .child(dot(color))
+                .child(div().flex_1().child(label.to_string()))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme::secondary())
+                        .child(count(&self.conns, filter).to_string()),
+                )
+                .on_click(cx.listener(move |ws, _: &ClickEvent, _, cx| {
+                    ws.filter = filter;
+                    cx.notify();
+                }))
+        };
+
+        div()
+            .w(px(212.))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .p_2()
+            .bg(theme::sidebar())
+            .border_r_1()
+            .border_color(theme::separator())
+            .child(caption("STATUS").px_2().pt_2().pb_1())
+            .child(item(Filter::All, "All", theme::blue(), cx))
+            .child(item(Filter::Online, "Online", theme::green(), cx))
+            .child(item(Filter::Connecting, "Connecting", theme::orange(), cx))
+            .child(item(Filter::Failed, "Error", theme::red(), cx))
+            .child(caption("ARCHITECTURES").px_2().pt_4().pb_1())
+            .children(
+                Arch::ALL.map(|arch| item(Filter::Arch(arch), arch.label(), theme::arch(arch), cx)),
+            )
+    }
+
+    fn table(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let header = div()
+            .flex()
+            .items_center()
+            .h(px(28.))
+            .px_4()
+            .border_b_1()
+            .border_color(theme::separator())
+            .text_size(px(11.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme::secondary())
+            .child(div().flex_1().child("Name"))
+            .child(div().w(px(110.)).child("Architecture"))
+            .child(div().w(px(170.)).child("Address"))
+            .child(div().w(px(104.)).child("Status"))
+            .child(div().w(px(56.)).text_right().child("Peers"))
+            .child(div().w(px(70.)).text_right().child("Ping"))
+            .child(div().w(px(80.)).text_right().child("↑ / ↓"));
+
+        let rows = self.visible(cx);
+        let body: AnyElement = if rows.is_empty() {
+            self.empty_table(cx).into_any_element()
+        } else {
+            let mut list = Vec::with_capacity(rows.len());
+            for (i, conn) in rows.into_iter().enumerate() {
+                list.push(self.row(i, conn, cx));
+            }
+            let rows = list;
+            div()
+                .id("rows")
+                .flex_1()
+                .overflow_y_scroll()
+                .children(rows)
+                .into_any_element()
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(header)
+            .child(body)
+    }
+
+    fn empty_table(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let first_time = self.conns.is_empty();
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .child(
+                Icon::new(IconName::Network)
+                    .large()
+                    .text_color(theme::tertiary()),
+            )
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(if first_time {
+                        "No connections yet"
+                    } else {
+                        "Nothing matches this filter"
+                    }),
+            )
+            .when(first_time, |el| {
+                el.child(
+                    div()
+                        .text_color(theme::secondary())
+                        .child("Connect to a node, a peer or open a local mesh."),
+                )
+                .child(
+                    pressable("empty-connect")
+                        .mt_2()
+                        .px_4()
+                        .py_1p5()
+                        .rounded_full()
+                        .bg(theme::blue())
+                        .hover(|s| s.bg(theme::c(0x409cff)))
+                        .text_color(gpui_kit::white())
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("New connection")
+                        .on_click(
+                            cx.listener(|ws, _: &ClickEvent, window, cx| ws.open_sheet(window, cx)),
+                        ),
+                )
+            })
+    }
+
+    fn row(
+        &self,
+        index: usize,
+        conn: &Connection,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let id = conn.id;
+        let selected = self.selected == Some(id);
+        let latency = conn
+            .latency
+            .map_or("–".to_string(), |d| format!("{} ms", d.as_millis()));
+        let peers = match conn.arch {
+            Arch::WorstFlood => conn.peers.len().to_string(),
+            _ => conn
+                .node
+                .as_ref()
+                .and_then(|n| n.user_count)
+                .map_or("–".into(), |n| format!("≤{n}")),
+        };
+
+        div()
+            .id(("row", id as usize))
+            .flex()
+            .items_center()
+            .h(px(ROW_H))
+            .mx_2()
+            .px_2()
+            .rounded(px(7.))
+            .cursor_pointer()
+            .when(index % 2 == 1 && !selected, |el| {
+                el.bg(theme::tint(theme::label(), 0.025))
+            })
+            .when(selected, |el| el.bg(theme::blue()))
+            .when(!selected, |el| el.hover(|s| s.bg(theme::hairline())))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(conn.name.clone()),
+            )
+            .child(
+                div()
+                    .w(px(110.))
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(dot(theme::arch(conn.arch)))
+                    .child(conn.arch.label()),
+            )
+            .child(
+                div()
+                    .w(px(170.))
+                    .truncate()
+                    .text_color(if selected {
+                        theme::label()
+                    } else {
+                        theme::secondary()
+                    })
+                    .child(if conn.addr.is_empty() {
+                        "listening".to_string()
+                    } else {
+                        conn.addr.clone()
+                    }),
+            )
+            .child(div().w(px(104.)).child(status_pill(&conn.status, selected)))
+            .child(div().w(px(56.)).text_right().child(peers))
+            .child(div().w(px(70.)).text_right().child(latency))
+            .child(
+                div()
+                    .w(px(80.))
+                    .text_right()
+                    .child(format!("{} / {}", conn.sent, conn.received)),
+            )
+            .on_click(cx.listener(move |ws, _: &ClickEvent, _, cx| {
+                ws.selected = Some(id);
+                ws.composer_error = None;
+                cx.notify();
+            }))
+    }
+
+    fn details(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let segmented = div()
+            .flex()
+            .p(px(2.))
+            .gap(px(2.))
+            .rounded(px(9.))
+            .bg(theme::surface())
+            .children(Tab::ALL.map(|tab| {
+                let active = self.tab == tab;
+                pressable(SharedString::from(format!("tab-{}", tab.label())))
+                    .justify_center()
+                    .w(px(96.))
+                    .py(px(4.))
+                    .rounded(px(7.))
+                    .text_size(px(12.))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .when(active, |el| el.bg(theme::raised()).shadow_sm())
+                    .child(tab.label())
+                    .on_click(cx.listener(move |ws, _: &ClickEvent, _, cx| {
+                        ws.tab = tab;
+                        cx.notify();
+                    }))
+            }));
+
+        let body: AnyElement = match self.selected() {
+            None => div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(theme::tertiary())
+                .child("Pick a connection to see its details")
+                .into_any_element(),
+            Some(conn) => match self.tab {
+                Tab::Messages => self.messages(conn, cx).into_any_element(),
+                Tab::General => general(conn, &self.me).into_any_element(),
+                Tab::Peers => peers(conn).into_any_element(),
+                Tab::Log => log(conn).into_any_element(),
+            },
+        };
+
+        let tab_key = self.tab.label();
+        div()
+            .h(px(300.))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .border_t_1()
+            .border_color(theme::separator())
+            .bg(theme::tint(theme::c(0x000000), 0.12))
+            .child(div().flex().justify_center().py_2().child(segmented))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(body)
+                    .with_animation(
+                        SharedString::from(format!("tab-body-{tab_key}-{:?}", self.selected)),
+                        Animation::new(SPRING).with_easing(spring),
+                        |el, t| el.opacity(t).mt(px(6. * (1. - t))),
+                    ),
+            )
+    }
+
+    fn messages(&self, conn: &Connection, cx: &mut Context<Self>) -> impl IntoElement {
+        let bubbles: Vec<_> = conn.chat.iter().map(bubble).collect();
+        let chat: AnyElement = if bubbles.is_empty() {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(theme::tertiary())
+                .child(match conn.status {
+                    Status::Online => "No messages yet. Say hi.",
+                    _ => "Messages show up once the connection is online.",
+                })
+                .into_any_element()
+        } else {
+            div()
+                .id("chat")
+                .flex_1()
+                .overflow_y_scroll()
+                .px_4()
+                .py_2()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .children(bubbles)
+                .into_any_element()
+        };
+
+        let send = pressable("send")
+            .justify_center()
+            .size(px(28.))
+            .rounded_full()
+            .bg(theme::blue())
+            .child(icon(IconName::ArrowUp, gpui_kit::white()))
+            .on_click(cx.listener(|ws, _: &ClickEvent, window, cx| ws.send(window, cx)));
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(chat)
+            .when_some(self.composer_error.clone(), |el, error| {
+                el.child(
+                    div()
+                        .px_4()
+                        .pb_1()
+                        .text_size(px(12.))
+                        .text_color(theme::red())
+                        .child(error),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .pb_3()
+                    .when(conn.arch.needs_destination(), |el| {
+                        el.child(div().w(px(220.)).child(Input::new(&self.dest)))
+                    })
+                    .child(div().flex_1().child(Input::new(&self.composer)))
+                    .child(send),
+            )
+    }
+
+    fn status_bar(&self) -> impl IntoElement {
+        let (online, sent, received) = self.totals();
+        div()
+            .flex()
+            .items_center()
+            .gap_4()
+            .h(px(26.))
+            .px_4()
+            .bg(theme::chrome())
+            .border_t_1()
+            .border_color(theme::separator())
+            .text_size(px(11.))
+            .text_color(theme::secondary())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(dot(if online > 0 {
+                        theme::green()
+                    } else {
+                        theme::gray()
+                    }))
+                    .child(format!("{online} online")),
+            )
+            .child(format!("↑ {sent} sent"))
+            .child(format!("↓ {received} received"))
+            .child(div().flex_1())
+            .child(format!("Protocol v{}", env!("CARGO_PKG_VERSION")))
+    }
+
+    fn sheet_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let sheet = self.sheet.as_ref().expect("sheet is open");
+
+        let arch_picker = div()
+            .flex()
+            .p(px(2.))
+            .gap(px(2.))
+            .rounded(px(9.))
+            .bg(theme::window())
+            .children(Arch::ALL.map(|arch| {
+                let active = sheet.arch == arch;
+                pressable(SharedString::from(format!("arch-{}", arch.label())))
+                    .flex_1()
+                    .justify_center()
+                    .py(px(5.))
+                    .rounded(px(7.))
+                    .text_size(px(12.))
+                    .when(active, |el| {
+                        el.bg(theme::raised()).font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .child(dot(theme::arch(arch)))
+                    .child(arch.label())
+                    .on_click(cx.listener(move |ws, _: &ClickEvent, _, cx| {
+                        if let Some(sheet) = &mut ws.sheet {
+                            sheet.arch = arch;
+                            sheet.error = None;
+                        }
+                        cx.notify();
+                    }))
+            }));
+
+        let field = |label: &'static str, input: AnyElement| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme::secondary())
+                        .child(label),
+                )
+                .child(input)
+        };
+
+        let addr_label = match (sheet.arch, sheet.listen) {
+            (Arch::WorstFlood, _) => "Pair with (optional)",
+            (Arch::P2P, true) => "Listen on",
+            _ => "Address",
+        };
+
+        let card = div()
+            .id("sheet-card")
+            .w(px(440.))
+            .flex()
+            .flex_col()
+            .gap_4()
+            .p_5()
+            .rounded(px(16.))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::hairline())
+            .shadow_2xl()
+            .on_click(|_, _, cx: &mut App| cx.stop_propagation())
+            .child(
+                div()
+                    .text_size(px(17.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("New connection"),
+            )
+            .child(arch_picker)
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme::secondary())
+                    .child(sheet.arch.blurb()),
+            )
+            .child(field("Name", Input::new(&sheet.name).into_any_element()))
+            .child(field(
+                addr_label,
+                Input::new(&sheet.addr).into_any_element(),
+            ))
+            .child(field(
+                "Shared key",
+                Input::new(&sheet.key).mask_toggle().into_any_element(),
+            ))
+            .when(sheet.arch == Arch::P2P, |el| {
+                let listen = sheet.listen;
+                el.child(
+                    pressable("listen")
+                        .gap_2()
+                        .child(toggle(listen))
+                        .child("Wait for the peer to connect to me")
+                        .on_click(cx.listener(|ws, _: &ClickEvent, _, cx| {
+                            if let Some(sheet) = &mut ws.sheet {
+                                sheet.listen = !sheet.listen;
+                            }
+                            cx.notify();
+                        })),
+                )
+            })
+            .when_some(sheet.error.clone(), |el, error| {
+                el.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme::red())
+                        .child(error),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        pressable("cancel")
+                            .px_4()
+                            .py_1p5()
+                            .rounded_full()
+                            .bg(theme::raised())
+                            .child("Cancel")
+                            .on_click(cx.listener(|ws, _: &ClickEvent, _, cx| {
+                                ws.sheet = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        pressable("submit")
+                            .px_4()
+                            .py_1p5()
+                            .rounded_full()
+                            .bg(theme::blue())
+                            .text_color(gpui_kit::white())
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Connect")
+                            .on_click(cx.listener(|ws, _: &ClickEvent, _, cx| ws.submit_sheet(cx))),
+                    ),
+            )
+            .with_animation(
+                "sheet-in",
+                Animation::new(SPRING).with_easing(spring),
+                |el, t| el.opacity(t).mt(px(18. * (1. - t))),
+            );
+
+        div()
+            .id("scrim")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(tint(theme::c(0x000000), 0.45))
+            .on_click(cx.listener(|ws, _: &ClickEvent, _, cx| {
+                ws.sheet = None;
+                cx.notify();
+            }))
+            .child(card)
+    }
+}
+
+fn status_pill(status: &Status, on_blue: bool) -> impl IntoElement {
+    let color = theme::status(status);
+    div()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .px_2()
+        .py(px(1.))
+        .rounded_full()
+        .w(relative(0.92))
+        .bg(tint(color, if on_blue { 0.35 } else { 0.16 }))
+        .text_color(if on_blue { theme::label() } else { color })
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .child(dot(color))
+        .child(status.label().to_string())
+}
+
+fn toggle(on: bool) -> impl IntoElement {
+    div()
+        .w(px(38.))
+        .h(px(22.))
+        .p(px(2.))
+        .rounded_full()
+        .flex()
+        .when(on, |el| el.justify_end())
+        .bg(if on { theme::green() } else { theme::raised() })
+        .child(
+            div()
+                .size(px(18.))
+                .rounded_full()
+                .bg(gpui_kit::white())
+                .shadow_sm(),
+        )
+}
+
+fn bubble(b: &Bubble) -> impl IntoElement {
+    let badge = match (b.mine, b.verified) {
+        (true, _) => None,
+        (false, true) => Some(("MAC verified", theme::green())),
+        (false, false) => Some(("MAC does not match", theme::orange())),
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .map(|el| {
+            if b.mine {
+                el.items_end()
+            } else {
+                el.items_start()
+            }
+        })
+        .child(
+            div()
+                .max_w(relative(0.7))
+                .px_3()
+                .py_1p5()
+                .rounded(px(16.))
+                .bg(if b.mine {
+                    theme::blue()
+                } else {
+                    theme::raised()
+                })
+                .when(b.mine, |el| el.text_color(gpui_kit::white()))
+                .child(b.text.clone()),
+        )
+        .child(
+            div()
+                .flex()
+                .gap_2()
+                .px_2()
+                .text_size(px(10.))
+                .text_color(theme::tertiary())
+                .when_some(b.to.clone(), |el, to| {
+                    el.child(format!(
+                        "{} {}",
+                        if b.mine { "to" } else { "from" },
+                        short_id(&to)
+                    ))
+                })
+                .when_some(badge, |el, (text, color)| {
+                    el.child(div().text_color(color).child(text))
+                }),
+        )
+}
+
+fn group(rows: Vec<(&'static str, String)>) -> impl IntoElement {
+    let last = rows.len().saturating_sub(1);
+    div()
+        .rounded(px(10.))
+        .bg(theme::surface())
+        .children(rows.into_iter().enumerate().map(|(i, (key, value))| {
+            div()
+                .flex()
+                .justify_between()
+                .gap_4()
+                .px_3()
+                .py_2()
+                .when(i != last, |el| {
+                    el.border_b_1().border_color(theme::separator())
+                })
+                .child(div().text_color(theme::secondary()).child(key))
+                .child(div().truncate().child(value))
+        }))
+}
+
+fn general(conn: &Connection, me: &str) -> impl IntoElement {
+    let mut connection = vec![
+        ("Architecture", conn.arch.label().to_string()),
+        (
+            "Address",
+            if conn.addr.is_empty() {
+                "–".into()
+            } else {
+                conn.addr.clone()
+            },
+        ),
+        (
+            "Status",
+            match &conn.status {
+                Status::Failed(reason) => format!("Error: {reason}"),
+                other => other.label().to_string(),
+            },
+        ),
+        ("Your ID", me.to_string()),
+    ];
+    if let Some(latency) = conn.latency {
+        connection.push(("Ping", ms(latency)));
+    }
+
+    let node = conn.node.as_ref().map(|n| {
+        group(vec![
+            (
+                "Rate limit",
+                if n.rate_limit == 0 {
+                    "Off".into()
+                } else {
+                    format!("1 message every {}s", n.rate_limit)
+                },
+            ),
+            (
+                "User cap",
+                n.user_count.map_or("Unlimited".into(), |c| c.to_string()),
+            ),
+            ("Handshake timeout", format!("{}s", n.timeout)),
+            ("Max length", format!("{} bytes", n.max_message_length)),
+            ("ID rule", n.userid_format_rule.clone()),
+        ])
+    });
+
+    let column = |title: &'static str, body: AnyElement| {
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(caption(title).px_1())
+            .child(body)
+    };
+
+    div()
+        .id("general")
+        .flex_1()
+        .overflow_y_scroll()
+        .px_4()
+        .pb_3()
+        .flex()
+        .gap_4()
+        .child(column("CONNECTION", group(connection).into_any_element()))
+        .when_some(node, |el, node| {
+            el.child(column("NODE SETTINGS", node.into_any_element()))
+        })
+}
+
+fn peers(conn: &Connection) -> impl IntoElement {
+    let body: AnyElement = if conn.peers.is_empty() {
+        div()
+            .text_color(theme::tertiary())
+            .child(match conn.arch {
+                Arch::WorstFlood => "No one has paired with the mesh yet.",
+                Arch::P2P => "In P2P the only peer is whoever is on the other end.",
+                _ => "The node doesn't reveal who else is connected.",
+            })
+            .into_any_element()
+    } else {
+        group(conn.peers.iter().map(|p| ("Peer", p.clone())).collect()).into_any_element()
+    };
+    div().flex_1().px_4().pb_3().child(body)
+}
+
+fn log(conn: &Connection) -> impl IntoElement {
+    div()
+        .id("log")
+        .flex_1()
+        .overflow_y_scroll()
+        .px_4()
+        .pb_3()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .text_size(px(12.))
+        .children(conn.log.iter().rev().map(|line| {
+            div()
+                .flex()
+                .gap_2()
+                .child(div().text_color(theme::tertiary()).child("•"))
+                .child(div().text_color(theme::secondary()).child(line.clone()))
+        }))
+}
+
+fn short_id(id: &str) -> String {
+    if id.len() > 12 {
+        format!("{}…{}", &id[..6], &id[id.len() - 4..])
+    } else {
+        id.to_string()
+    }
+}
+
+fn ms(latency: std::time::Duration) -> String {
+    match latency.as_millis() {
+        0 => "<1 ms".into(),
+        n => format!("{n} ms"),
+    }
+}
