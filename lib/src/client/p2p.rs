@@ -7,7 +7,7 @@
 use rkyv::{Archive, Deserialize, Serialize};
 use std::io::{
     Error,
-    ErrorKind::{ConnectionAborted, Other},
+    ErrorKind::{ConnectionAborted, Other, UnexpectedEof},
     Read,
 };
 use tokio::{
@@ -239,19 +239,31 @@ pub async fn p2p_send_encrypted_message(
     }
 }
 
+/// Size, in bytes, of a serialized P2P payload. Every field is a fixed size array, so every payload
+/// has exactly this size, which is what lets a receiver tell where one ends even when TCP splits it.
+pub fn p2p_payload_size() -> usize {
+    let payload =
+        ClientMessage::build_p2p_payload([0; MESSAGE_MAX_SIZE], [0; MAC_SIZE], [0; USER_ID_SIZE]);
+    ClientMessage::serialize(&payload)
+        .expect("Could not serialize an empty P2P payload")
+        .len()
+}
+
 /// Receives a single message payload sent by [p2p_send_encrypted_message] through `stream`.
 /// - On sucess: the payload, which carries the (encrypted) message, its MAC and the sender's own ID
 /// - On error: the peer closed the connection or sent something that is not a P2P payload
 pub async fn p2p_receive_encrypted_message(
     stream: &mut TcpStream,
 ) -> Result<ClientP2PExchangePayload, Error> {
-    let mut buf = [0u8; BUFFER_DEFAULT_SIZE];
-    let read = stream.read(&mut buf).await?;
-    if read == 0 {
-        return Err(Error::new(ConnectionAborted, "Peer closed the connection"));
+    let mut buf = vec![0u8; p2p_payload_size()];
+    if let Err(err) = stream.read_exact(&mut buf).await {
+        return Err(match err.kind() {
+            UnexpectedEof => Error::new(ConnectionAborted, "Peer closed the connection"),
+            _ => err,
+        });
     }
 
-    match ClientMessage::deserialize(&buf[..read])? {
+    match ClientMessage::deserialize(&buf)? {
         ClientMessage::ClientP2PExchangePayload(payload) => Ok(*payload),
         _ => Err(Error::other("Did not receive a P2P payload")),
     }

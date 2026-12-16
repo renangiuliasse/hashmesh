@@ -13,8 +13,8 @@ use lib::{
     client::{
         ClientMessage, PING_TIMEOUT, User, id_to_string,
         p2p::{
-            EncryptedMessage, Fingerprint, MAC, p2p_initiate_handshake, p2p_send_encrypted_message,
-            treat_incoming_p2p_handshake,
+            EncryptedMessage, Fingerprint, MAC, p2p_initiate_handshake, p2p_payload_size,
+            p2p_send_encrypted_message, treat_incoming_p2p_handshake,
         },
         ping_and_wait, send_default_hanshake,
         worst_flood::{FloodEvent, WorstFloodPeer},
@@ -389,6 +389,10 @@ async fn p2p_session(
 
     let _ = events.send(Event::Status(id, Status::Online));
 
+    // TCP may split a payload (or merge two), so bytes pile up here until a whole one has arrived
+    let payload_size = p2p_payload_size();
+    let mut pending = Vec::with_capacity(payload_size * 2);
+
     loop {
         tokio::select! {
             out = outbox.recv() => {
@@ -400,20 +404,23 @@ async fn p2p_session(
             ready = stream.readable() => {
                 ready?;
                 let mut buf = [0u8; BUFFER_DEFAULT_SIZE];
-                let read = match stream.try_read(&mut buf) {
+                match stream.try_read(&mut buf) {
                     Ok(0) => return Ok(()),
-                    Ok(read) => read,
+                    Ok(read) => pending.extend_from_slice(&buf[..read]),
                     Err(e) if e.kind() == WouldBlock => continue,
                     Err(e) => return Err(e),
                 };
-                match ClientMessage::deserialize(&buf[..read])? {
-                    ClientMessage::ClientP2PExchangePayload(payload) => {
-                        let mut bubble = open(&key, payload.encrypted_message(), payload.mac());
-                        bubble.to = Some(id_to_string(payload.peer_id()));
-                        let _ = events.send(Event::Incoming(id, bubble));
-                    }
-                    other => {
-                        let _ = events.send(Event::Log(id, format!("Ignored {other:?}")));
+                while pending.len() >= payload_size {
+                    let bytes: Vec<u8> = pending.drain(..payload_size).collect();
+                    match ClientMessage::deserialize(&bytes)? {
+                        ClientMessage::ClientP2PExchangePayload(payload) => {
+                            let mut bubble = open(&key, payload.encrypted_message(), payload.mac());
+                            bubble.to = Some(id_to_string(payload.peer_id()));
+                            let _ = events.send(Event::Incoming(id, bubble));
+                        }
+                        other => {
+                            let _ = events.send(Event::Log(id, format!("Ignored {other:?}")));
+                        }
                     }
                 }
             }
@@ -759,6 +766,47 @@ mod tests {
         let reply = incoming(&mut guest_events, &rt, 2);
         assert_eq!(reply.text, "who's there");
         assert!(reply.verified);
+    }
+
+    #[test]
+    fn p2p_payload_split_across_tcp_segments_arrives_whole() {
+        use tokio::io::AsyncWriteExt;
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let port = lib::get_free_port();
+        let addr = format!("127.0.0.1:{port}");
+
+        let (host, mut host_events) = start(User::new().id_string());
+        host.send(Command::Connect {
+            id: 1,
+            arch: Arch::P2P,
+            addr: addr.clone(),
+            key: "k".into(),
+            listen: true,
+            me: None,
+        })
+        .unwrap();
+        wait_for(&mut host_events, &rt, |e| matches!(e, Event::Log(1, _)));
+
+        let (message, mac) = seal("k", "split in two");
+        let payload = ClientMessage::build_p2p_payload(message, mac, User::new().id());
+        let bytes = ClientMessage::serialize(&payload).unwrap();
+
+        let _stream = rt.block_on(async {
+            let (mut stream, _) = p2p_initiate_handshake(addr, Fingerprint { key: "k".into() })
+                .await
+                .unwrap();
+            let half = bytes.len() / 2;
+            stream.write_all(&bytes[..half]).await.unwrap();
+            stream.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            stream.write_all(&bytes[half..]).await.unwrap();
+            stream
+        });
+
+        let bubble = incoming(&mut host_events, &rt, 1);
+        assert_eq!(bubble.text, "split in two");
+        assert!(bubble.verified);
     }
 
     #[test]
