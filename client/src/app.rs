@@ -1,5 +1,5 @@
 use gpui_kit::{
-    AppContext, ClipboardItem, Context, Entity, Subscription, Task, Window,
+    AppContext, Context, Entity, Subscription, Task, Window,
     base::input::{InputEvent, InputState},
 };
 use lib::client::User;
@@ -320,8 +320,8 @@ impl Workspace {
         }
     }
 
-    pub fn copy_id(&self, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(self.me.clone()));
+    pub fn copy_id(&self, window: &mut Window, cx: &mut Context<Self>) {
+        crate::ui::copy(self.me.clone(), window, cx);
     }
 
     pub fn totals(&self) -> (usize, usize, usize) {

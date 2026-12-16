@@ -2,7 +2,10 @@ use gpui_kit::{
     Animation, AnimationExt, AnyElement, App, ClickEvent, Context, Div, ElementId, FontWeight,
     Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement, Render, SharedString,
     Stateful, StatefulInteractiveElement, Styled, Window,
-    component::{Icon, IconName, Sizable, TitleBar, input::Input},
+    ClipboardItem,
+    component::{
+        Icon, IconName, Sizable, TitleBar, WindowExt, input::Input, notification::Notification,
+    },
     div,
     prelude::FluentBuilder,
     px, relative,
@@ -59,6 +62,11 @@ fn pressable(id: impl Into<ElementId>) -> Stateful<Div> {
         .rounded(px(8.))
         .hover(|s| s.bg(theme::hairline()))
         .active(|s| s.opacity(0.6))
+}
+
+pub fn copy(text: String, window: &mut Window, cx: &mut App) {
+    cx.write_to_clipboard(ClipboardItem::new_string(text));
+    window.push_notification(Notification::success("Copied to clipboard"), cx);
 }
 
 fn caption(text: impl Into<SharedString>) -> Div {
@@ -174,7 +182,7 @@ impl Workspace {
                             )
                             .child(icon(IconName::Copy, theme::tertiary()))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(|ws, _: &ClickEvent, _, cx| ws.copy_id(cx))),
+                            .on_click(cx.listener(|ws, _: &ClickEvent, window, cx| ws.copy_id(window, cx))),
                     ),
             )
     }
@@ -304,7 +312,6 @@ impl Workspace {
                         .py_1p5()
                         .rounded_full()
                         .bg(theme::blue())
-                        .hover(|s| s.bg(theme::c(0x409cff)))
                         .text_color(gpui_kit::white())
                         .font_weight(FontWeight::MEDIUM)
                         .child("New connection")
@@ -790,7 +797,14 @@ fn bubble(b: &Bubble) -> impl IntoElement {
                     theme::raised()
                 })
                 .when(b.mine, |el| el.text_color(gpui_kit::white()))
-                .child(b.text.clone()),
+                .child(
+                    pressable(SharedString::from(format!("copy-msg-{}", b.text.len())))
+                        .child(b.text.clone())
+                        .on_click({
+                            let text = b.text.clone();
+                            move |_, window, cx: &mut App| copy(text.clone(), window, cx)
+                        }),
+                ),
         )
         .child(
             div()
@@ -800,11 +814,16 @@ fn bubble(b: &Bubble) -> impl IntoElement {
                 .text_size(px(10.))
                 .text_color(theme::tertiary())
                 .when_some(b.to.clone(), |el, to| {
-                    el.child(format!(
+                    let label = format!(
                         "{} {}",
                         if b.mine { "to" } else { "from" },
                         short_id(&to)
-                    ))
+                    );
+                    el.child(
+                        pressable(SharedString::from(format!("copy-to-{to}")))
+                            .child(label)
+                            .on_click(move |_, window, cx: &mut App| copy(to.clone(), window, cx)),
+                    )
                 })
                 .when_some(badge, |el, (text, color)| {
                     el.child(div().text_color(color).child(text))
@@ -812,7 +831,7 @@ fn bubble(b: &Bubble) -> impl IntoElement {
         )
 }
 
-fn group(rows: Vec<(&'static str, String)>) -> impl IntoElement {
+fn group(prefix: &'static str, rows: Vec<(&'static str, String)>) -> impl IntoElement {
     let last = rows.len().saturating_sub(1);
     div()
         .rounded(px(10.))
@@ -828,7 +847,17 @@ fn group(rows: Vec<(&'static str, String)>) -> impl IntoElement {
                     el.border_b_1().border_color(theme::separator())
                 })
                 .child(div().text_color(theme::secondary()).child(key))
-                .child(div().truncate().child(value))
+                .child(
+                    pressable(SharedString::from(format!("copy-{prefix}-{i}")))
+                        .min_w_0()
+                        .px_1()
+                        .gap_1p5()
+                        .child(div().truncate().child(value.clone()))
+                        .child(icon(IconName::Copy, theme::tertiary()))
+                        .on_click(move |_, window, cx: &mut App| {
+                            copy(value.clone(), window, cx)
+                        }),
+                )
         }))
 }
 
@@ -857,7 +886,7 @@ fn general(conn: &Connection, me: &str) -> impl IntoElement {
     }
 
     let node = conn.node.as_ref().map(|n| {
-        group(vec![
+        group("node", vec![
             (
                 "Rate limit",
                 if n.rate_limit == 0 {
@@ -895,7 +924,7 @@ fn general(conn: &Connection, me: &str) -> impl IntoElement {
         .pb_3()
         .flex()
         .gap_4()
-        .child(column("CONNECTION", group(connection).into_any_element()))
+        .child(column("CONNECTION", group("conn", connection).into_any_element()))
         .when_some(node, |el, node| {
             el.child(column("NODE SETTINGS", node.into_any_element()))
         })
@@ -912,7 +941,7 @@ fn peers(conn: &Connection) -> impl IntoElement {
             })
             .into_any_element()
     } else {
-        group(conn.peers.iter().map(|p| ("Peer", p.clone())).collect()).into_any_element()
+        group("peer", conn.peers.iter().map(|p| ("Peer", p.clone())).collect()).into_any_element()
     };
     div().flex_1().px_4().pb_3().child(body)
 }
@@ -928,12 +957,14 @@ fn log(conn: &Connection) -> impl IntoElement {
         .flex_col()
         .gap_1()
         .text_size(px(12.))
-        .children(conn.log.iter().rev().map(|line| {
-            div()
-                .flex()
+        .children(conn.log.iter().rev().enumerate().map(|(i, line)| {
+            let text = line.clone();
+            pressable(SharedString::from(format!("copy-log-{i}")))
                 .gap_2()
+                .px_1()
                 .child(div().text_color(theme::tertiary()).child("•"))
                 .child(div().text_color(theme::secondary()).child(line.clone()))
+                .on_click(move |_, window, cx: &mut App| copy(text.clone(), window, cx))
         }))
 }
 
