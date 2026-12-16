@@ -34,7 +34,7 @@ use tokio::{
 use crate::{
     BUFFER_DEFAULT_SIZE, DenialReasonMessage, MESSAGE_MAX_SIZE, Message, NodePossibleArchitecture,
     Ping, SoftwareVersion,
-    client::{ClientDefaultHandshake, ClientMessage, id_to_string, p2p::UserID},
+    client::{ClientDefaultHandshake, ClientMessage, p2p::UserID},
     payload::{EncryptedPayload, RoutedPayload},
     session::{recv_message, send_message},
 };
@@ -99,8 +99,17 @@ impl NodeSettings {
 
     /// Checks that the settings can actually be used (the ID rule is a valid regex, the max length fits a message...)
     pub fn validate(&self) -> Result<(), Error> {
-        Regex::new(&self.userid_format_rule)
+        anchored_rule(&self.userid_format_rule)
             .map_err(|e| Error::new(InvalidData, format!("Invalid userid_format_rule: {e}")))?;
+        if self.timeout == 0 {
+            return Err(Error::new(InvalidData, "timeout must be at least 1 second"));
+        }
+        if self.max_message_length == 0 {
+            return Err(Error::new(
+                InvalidData,
+                "max_message_length must be at least 1",
+            ));
+        }
         if self.max_message_length as usize > MESSAGE_MAX_SIZE {
             return Err(Error::new(
                 InvalidData,
@@ -118,10 +127,42 @@ impl NodeSettings {
         RateLimiter::new(Duration::from_secs(u64::from(self.rate_limit)))
     }
 
-    /// Checks `id` against the `userid_format_rule`. An invalid rule matches nothing.
-    pub fn accepts_user_id(&self, id: &UserID) -> bool {
-        Regex::new(&self.userid_format_rule).is_ok_and(|rule| rule.is_match(&id_to_string(id)))
+    /// Strictly checks a user ID, returning the reason it is refused. An ID is only accepted when it:
+    /// - is not empty
+    /// - has nothing but null padding after its text (no null bytes in the middle)
+    /// - is made of printable ASCII only (no spaces, control characters or multi-byte characters)
+    /// - matches the whole `userid_format_rule` (the rule is anchored, a partial match is not enough)
+    pub fn check_user_id(&self, id: &UserID) -> Result<(), &'static str> {
+        let end = id.iter().position(|b| *b == 0).unwrap_or(id.len());
+        let (text, padding) = id.split_at(end);
+        if text.is_empty() {
+            return Err("User ID is empty");
+        }
+        if padding.iter().any(|b| *b != 0) {
+            return Err("User ID has data after its padding");
+        }
+        if !text.iter().all(|b| (0x21..=0x7e).contains(b)) {
+            return Err("User ID must be printable ASCII");
+        }
+        let text = std::str::from_utf8(text).map_err(|_| "User ID must be printable ASCII")?;
+        let rule = anchored_rule(&self.userid_format_rule)
+            .map_err(|_| "This Node has an invalid userid_format_rule")?;
+        if rule.is_match(text) {
+            Ok(())
+        } else {
+            Err("User ID doesn't follow this Node's userid_format_rule")
+        }
     }
+
+    /// Whether [NodeSettings::check_user_id] accepts `id`.
+    pub fn accepts_user_id(&self, id: &UserID) -> bool {
+        self.check_user_id(id).is_ok()
+    }
+}
+
+/// Compiles the rule so it has to match the whole ID.
+fn anchored_rule(rule: &str) -> Result<Regex, regex::Error> {
+    Regex::new(&format!("^(?:{rule})$"))
 }
 
 #[derive(Archive, Serialize, Deserialize, Debug, PartialEq)]
@@ -200,6 +241,9 @@ pub enum NodeMessage {
     NodeHandshake(NodeHandshake),
     /// `{ version, "ok" }` Node-to-Node handshake accepted.
     NodeHandshakeAck(NodeHandshakeAck),
+    /// The Node accepted a [crate::client::ClientMessage::ClientSetId], this is the user's new ID.
+    IdChanged(UserID),
+
     /// A user that can be reached through the sender Node.
     UserAnnounce(UserAnnounce),
     /// `{ encrypted_msg, MAC, dest }`, Node-to-Node message that is on its way to `dest`.
@@ -318,12 +362,8 @@ where
         ));
     }
 
-    if !config.accepts_user_id(&handshake.get_own_id()) {
-        return deny(
-            stream,
-            "User ID doesn't follow this Node's userid_format_rule",
-        )
-        .await;
+    if let Err(reason) = config.check_user_id(&handshake.get_own_id()) {
+        return deny(stream, reason).await;
     }
 
     if let Err(reason) = admission(&handshake) {
@@ -458,6 +498,41 @@ mod tests {
         assert!(settings.accepts_user_id(&id_from(&v7)));
         assert!(!settings.accepts_user_id(&id_from(&v4)));
         assert!(!settings.accepts_user_id(&id_from("not an id")));
+    }
+
+    #[test]
+    fn user_ids_are_checked_strictly() {
+        let loose = NodeSettings::new(NodePossibleArchitecture::Shout)
+            .with_userid_format_rule(".*");
+        let empty = [0u8; USER_ID_SIZE];
+        assert_eq!(loose.check_user_id(&empty), Err("User ID is empty"));
+
+        let mut nul_inside = id_from("ab");
+        nul_inside[4] = b'c';
+        assert_eq!(
+            loose.check_user_id(&nul_inside),
+            Err("User ID has data after its padding")
+        );
+
+        for bad in ["has space", "tab\there", "caf\u{e9}"] {
+            assert_eq!(
+                loose.check_user_id(&id_from(bad)),
+                Err("User ID must be printable ASCII"),
+                "{bad}"
+            );
+        }
+        assert!(loose.check_user_id(&[b'a'; USER_ID_SIZE]).is_ok());
+
+        // a rule that only matches part of the ID is not enough
+        let partial = NodeSettings::new(NodePossibleArchitecture::Shout)
+            .with_userid_format_rule("[a-z]{3}");
+        assert!(partial.check_user_id(&id_from("abc")).is_ok());
+        assert!(partial.check_user_id(&id_from("abcd")).is_err());
+        assert!(partial.check_user_id(&id_from("1abc")).is_err());
+
+        let v7 = uuid::Uuid::now_v7().simple().to_string();
+        let default = NodeSettings::new(NodePossibleArchitecture::Shout);
+        assert!(default.check_user_id(&id_from(&v7)).is_ok());
     }
 
     #[test]

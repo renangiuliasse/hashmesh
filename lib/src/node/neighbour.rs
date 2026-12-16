@@ -34,7 +34,7 @@ use crate::{
         node_initiate_handshake, node_respond_handshake, process_user_handshake,
     },
     payload::{RoutedPayload, SeenCache},
-    session::{Outbox, encode, lock, recv_message, spawn_writer},
+    session::{MAX_STRIKES, Outbox, encode, lock, recv_message, spawn_writer},
 };
 
 const SEEN_CAPACITY: usize = 4096;
@@ -192,7 +192,7 @@ impl NeighbourNode {
         }
     }
 
-    async fn run_user(&self, user_id: UserID, stream: TcpStream) -> Result<(), Error> {
+    async fn run_user(&self, mut user_id: UserID, stream: TcpStream) -> Result<(), Error> {
         let (mut reader, writer) = stream.into_split();
         let (outbox, _writer_task) = spawn_writer(writer);
 
@@ -206,13 +206,36 @@ impl NeighbourNode {
         }
         self.announce(user_id, None);
 
+        let mut strikes = 0;
         while let Ok(message) = recv_message(&mut reader).await {
-            if let Message::ClientMessage(ClientMessage::ClientRouted(payload)) = message {
-                match self.check(&user_id, &payload) {
-                    Ok(()) => self.route(*payload, None),
-                    Err(reason) => {
-                        let _ = outbox.try_send(encode(&NodeMessage::denial(reason))?);
+            let denied = match message {
+                Message::ClientMessage(ClientMessage::ClientRouted(payload)) => {
+                    match self.check(&user_id, &payload) {
+                        Ok(()) => {
+                            self.route(*payload, None);
+                            None
+                        }
+                        Err(reason) => Some(reason),
                     }
+                }
+                Message::ClientMessage(ClientMessage::ClientSetId(new_id)) => {
+                    match self.rename(&user_id, new_id, &outbox) {
+                        Ok(()) => {
+                            user_id = new_id;
+                            let ok = Message::NodeMessage(NodeMessage::IdChanged(new_id));
+                            let _ = outbox.try_send(encode(&ok)?);
+                            None
+                        }
+                        Err(reason) => Some(reason),
+                    }
+                }
+                _ => Some("Unexpected message"),
+            };
+            if let Some(reason) = denied {
+                let _ = outbox.try_send(encode(&NodeMessage::denial(reason))?);
+                strikes += 1;
+                if strikes >= MAX_STRIKES {
+                    break;
                 }
             }
         }
@@ -221,6 +244,28 @@ impl NeighbourNode {
         state.local_users.remove(&user_id);
         state.known_users.remove(&user_id);
         state.limiter.forget(&user_id);
+        Ok(())
+    }
+
+    /// Gives the local user `old` the ID `new`, if the Node accepts it and nobody it knows has it.
+    /// Paired Nodes are told about the new ID (there is no way to tell them the old one is gone).
+    fn rename(&self, old: &UserID, new: UserID, outbox: &Outbox) -> Result<(), &'static str> {
+        self.inner.settings.check_user_id(&new)?;
+        if new == *old {
+            return Ok(());
+        }
+        {
+            let mut state = lock(&self.inner.state);
+            if state.known_users.contains_key(&new) {
+                return Err("A user with this ID already exists");
+            }
+            state.local_users.remove(old);
+            state.known_users.remove(old);
+            state.limiter.forget(old);
+            state.local_users.insert(new, outbox.clone());
+            state.known_users.insert(new, Reach::Local);
+        }
+        self.announce(new, None);
         Ok(())
     }
 
@@ -279,6 +324,13 @@ impl NeighbourNode {
         }
         if len > self.inner.settings.max_message_length as usize {
             return Err("Message is longer than this Node's max_message_length");
+        }
+        self.inner
+            .settings
+            .check_user_id(&payload.dest_id)
+            .map_err(|_| "Destination ID is not valid for this Node")?;
+        if payload.dest_id == *sender {
+            return Err("Can't send a message to yourself");
         }
         if !lock(&self.inner.state)
             .limiter

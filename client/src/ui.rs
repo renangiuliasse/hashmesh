@@ -4,7 +4,10 @@ use gpui_kit::{
     Stateful, StatefulInteractiveElement, Styled, Window,
     ClipboardItem,
     component::{
-        Icon, IconName, Sizable, TitleBar, WindowExt, input::Input, notification::Notification,
+        Icon, IconName, Sizable, TitleBar, WindowExt,
+        input::Input,
+        menu::{ContextMenuExt, PopupMenuItem},
+        notification::Notification,
     },
     div,
     prelude::FluentBuilder,
@@ -13,7 +16,7 @@ use gpui_kit::{
 
 use crate::{
     app::{Tab, Workspace},
-    model::{Arch, Bubble, Connection, Filter, Status, count},
+    model::{Arch, Bubble, ConnId, Connection, Filter, Status, count},
     theme::{self, SPRING, spring, tint},
 };
 
@@ -49,6 +52,7 @@ impl Render for Workspace {
             )
             .child(self.status_bar())
             .when(self.sheet.is_some(), |el| el.child(self.sheet_view(cx)))
+            .when(self.id_sheet.is_some(), |el| el.child(self.id_sheet_view(cx)))
     }
 }
 
@@ -178,7 +182,7 @@ impl Workspace {
                                 div()
                                     .text_size(px(12.))
                                     .text_color(theme::secondary())
-                                    .child(short_id(&self.me)),
+                                    .child(short_id(&self.current_me())),
                             )
                             .child(icon(IconName::Copy, theme::tertiary()))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -342,6 +346,9 @@ impl Workspace {
                 .map_or("–".into(), |n| format!("≤{n}")),
         };
 
+        let ws = cx.entity();
+        let (status, temporary, arch) = (conn.status.clone(), conn.temporary, conn.arch);
+
         div()
             .id(("row", id as usize))
             .flex()
@@ -397,11 +404,51 @@ impl Workspace {
                     .text_right()
                     .child(format!("{} / {}", conn.sent, conn.received)),
             )
-            .on_click(cx.listener(move |ws, _: &ClickEvent, _, cx| {
+            .on_click(cx.listener(move |ws, e: &ClickEvent, _, cx| {
                 ws.selected = Some(id);
                 ws.composer_error = None;
+                if e.click_count() == 2 {
+                    ws.reconnect(id, cx);
+                }
                 cx.notify();
             }))
+            .context_menu(move |menu, _, _| {
+                type Action = fn(&mut Workspace, ConnId, &mut Window, &mut Context<Workspace>);
+                let item = |label: &'static str, disabled: bool, action: Action| {
+                    let ws = ws.clone();
+                    PopupMenuItem::new(label)
+                        .disabled(disabled)
+                        .on_click(move |_, window, cx: &mut App| {
+                            ws.update(cx, |ws, cx| action(ws, id, window, cx));
+                        })
+                };
+                let open = matches!(status, Status::Connecting | Status::Online | Status::Listening);
+                menu.item(item("Reconnect", status == Status::Connecting || status == Status::Listening, |ws, id, _, cx| {
+                    ws.reconnect(id, cx)
+                }))
+                .item(item("Edit settings…", false, |ws, id, window, cx| {
+                    ws.edit_sheet(id, window, cx)
+                }))
+                .when(arch != Arch::P2P, |menu| {
+                    menu.item(item(
+                        "Set my ID…",
+                        status != Status::Online,
+                        |ws, id, window, cx| ws.open_id_sheet(id, window, cx),
+                    ))
+                })
+                .item(if temporary {
+                    item("Save connection", false, |ws, id, _, cx| {
+                        ws.set_temporary(id, false, cx)
+                    })
+                } else {
+                    item("Make temporary", false, |ws, id, _, cx| {
+                        ws.set_temporary(id, true, cx)
+                    })
+                })
+                .separator()
+                .item(item("Close", !open, |ws, id, _, cx| ws.close(id, cx)))
+                .item(item("Remove", false, |ws, id, _, cx| ws.remove(id, cx)))
+            })
     }
 
     fn details(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -443,7 +490,7 @@ impl Workspace {
                 .into_any_element(),
             Some(conn) => match self.tab {
                 Tab::Messages => self.messages(conn, cx).into_any_element(),
-                Tab::General => general(conn, &self.me).into_any_element(),
+                Tab::General => general(conn, &self.current_me()).into_any_element(),
                 Tab::Peers => peers(conn).into_any_element(),
                 Tab::Log => log(conn).into_any_element(),
             },
@@ -640,7 +687,11 @@ impl Workspace {
                 div()
                     .text_size(px(17.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("New connection"),
+                    .child(if sheet.editing.is_some() {
+                        "Edit connection"
+                    } else {
+                        "New connection"
+                    }),
             )
             .child(arch_picker)
             .child(
@@ -673,6 +724,18 @@ impl Workspace {
                         })),
                 )
             })
+            .child(
+                pressable("temporary")
+                    .gap_2()
+                    .child(toggle(sheet.temporary))
+                    .child("Temporary, forget it when the app closes")
+                    .on_click(cx.listener(|ws, _: &ClickEvent, _, cx| {
+                        if let Some(sheet) = &mut ws.sheet {
+                            sheet.temporary = !sheet.temporary;
+                        }
+                        cx.notify();
+                    })),
+            )
             .when_some(sheet.error.clone(), |el, error| {
                 el.child(
                     div()
@@ -706,7 +769,11 @@ impl Workspace {
                             .bg(theme::blue())
                             .text_color(gpui_kit::white())
                             .font_weight(FontWeight::MEDIUM)
-                            .child("Connect")
+                            .child(if sheet.editing.is_some() {
+                                "Save and reconnect"
+                            } else {
+                                "Connect"
+                            })
                             .on_click(cx.listener(|ws, _: &ClickEvent, _, cx| ws.submit_sheet(cx))),
                     ),
             )
@@ -726,6 +793,93 @@ impl Workspace {
             .bg(tint(theme::c(0x000000), 0.45))
             .on_click(cx.listener(|ws, _: &ClickEvent, _, cx| {
                 ws.sheet = None;
+                cx.notify();
+            }))
+            .child(card)
+    }
+}
+
+impl Workspace {
+    /// Sheet asking for the ID wanted on a connection. The Node accepts or denies it.
+    fn id_sheet_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let sheet = self.id_sheet.as_ref().expect("id sheet is open");
+
+        let card = div()
+            .id("id-sheet-card")
+            .w(px(440.))
+            .flex()
+            .flex_col()
+            .gap_4()
+            .p_5()
+            .rounded(px(16.))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::hairline())
+            .shadow_2xl()
+            .on_click(|_, _, cx: &mut App| cx.stop_propagation())
+            .child(
+                div()
+                    .text_size(px(17.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Set my ID"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme::secondary())
+                    .child("The node checks the ID against its rules and denies it if it is taken."),
+            )
+            .child(Input::new(&sheet.input))
+            .when_some(sheet.error.clone(), |el, error| {
+                el.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme::red())
+                        .child(error),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        pressable("id-cancel")
+                            .px_4()
+                            .py_1p5()
+                            .rounded_full()
+                            .bg(theme::raised())
+                            .child("Cancel")
+                            .on_click(cx.listener(|ws, _: &ClickEvent, _, cx| {
+                                ws.id_sheet = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        pressable("id-submit")
+                            .px_4()
+                            .py_1p5()
+                            .rounded_full()
+                            .bg(theme::blue())
+                            .text_color(gpui_kit::white())
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Ask the node")
+                            .on_click(cx.listener(|ws, _: &ClickEvent, _, cx| {
+                                ws.submit_id_sheet(cx)
+                            })),
+                    ),
+            );
+
+        div()
+            .id("id-scrim")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(tint(theme::c(0x000000), 0.45))
+            .on_click(cx.listener(|ws, _: &ClickEvent, _, cx| {
+                ws.id_sheet = None;
                 cx.notify();
             }))
             .child(card)

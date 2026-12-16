@@ -1,0 +1,10 @@
+{
+  "target_type": "shout",
+  "bind": "0.0.0.0:7777",
+  "rate_limit": 0,
+  "user_count": null,
+  "timeout": 30,
+  "userid_format_rule": "^[0-9a-f]{12}7[0-9a-f]{3}[89ab][0-9a-f]{15}$",
+  "max_message_length": 2048,
+  "pair": []
+}

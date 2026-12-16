@@ -8,6 +8,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::{
     model::{self, Arch, Bubble, ConnId, Connection, Filter, Status},
     net::{self, Command, Event},
+    store::{self, Saved},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -31,9 +32,19 @@ impl Tab {
     }
 }
 
+/// Asks for the ID the user wants on a connection.
+pub struct IdSheet {
+    pub conn: ConnId,
+    pub input: Entity<InputState>,
+    pub error: Option<String>,
+}
+
 pub struct Sheet {
+    /// The connection being edited, `None` when creating a new one.
+    pub editing: Option<ConnId>,
     pub arch: Arch,
     pub listen: bool,
+    pub temporary: bool,
     pub name: Entity<InputState>,
     pub addr: Entity<InputState>,
     pub key: Entity<InputState>,
@@ -47,6 +58,7 @@ pub struct Workspace {
     pub filter: Filter,
     pub tab: Tab,
     pub sheet: Option<Sheet>,
+    pub id_sheet: Option<IdSheet>,
     pub composer_error: Option<String>,
     pub search: Entity<InputState>,
     pub composer: Entity<InputState>,
@@ -100,6 +112,7 @@ impl Workspace {
             filter: Filter::All,
             tab: Tab::Messages,
             sheet: None,
+            id_sheet: None,
             composer_error: None,
             search,
             composer,
@@ -109,6 +122,7 @@ impl Workspace {
             _pump: pump,
             _subscriptions: subscriptions,
         };
+        ws.load_saved();
         ws.connect_from_args();
         ws
     }
@@ -131,8 +145,49 @@ impl Workspace {
             }
         }
         for (arch, addr) in targets {
-            self.connect(arch, String::new(), addr, key.clone(), false);
+            self.connect(arch, String::new(), addr, key.clone(), false, true);
         }
+    }
+
+    /// Saved connections come back closed, they are opened by the user (double click or the menu).
+    fn load_saved(&mut self) {
+        for saved in store::load() {
+            let Some(arch) = saved.arch() else { continue };
+            let id = self.next_id;
+            self.next_id += 1;
+            let mut conn = Connection::new(id, saved.name, arch, saved.addr);
+            conn.status = Status::Closed;
+            conn.key = saved.key;
+            conn.listen = saved.listen;
+            conn.my_id = saved.my_id;
+            conn.temporary = false;
+            conn.me = conn.my_id.clone().unwrap_or_else(|| self.me.clone());
+            self.conns.push(conn);
+        }
+    }
+
+    /// Writes every connection that is not temporary.
+    fn persist(&mut self) {
+        let saved: Vec<Saved> = self
+            .conns
+            .iter()
+            .filter(|c| !c.temporary)
+            .map(Saved::from_connection)
+            .collect();
+        if let Err(e) = store::save(&saved) {
+            let note = format!("Could not save connections: {e}");
+            if let Some(conn) = self.selected.and_then(|id| self.conn_mut(id)) {
+                conn.log.push(note);
+            }
+        }
+    }
+
+    /// The ID of the selected connection, or the default one.
+    pub fn current_me(&self) -> String {
+        self.selected()
+            .map(|c| c.me.clone())
+            .filter(|me| !me.is_empty())
+            .unwrap_or_else(|| self.me.clone())
     }
 
     pub fn selected(&self) -> Option<&Connection> {
@@ -188,10 +243,31 @@ impl Workspace {
                     conn.log.push(line);
                 }
             }
+            Event::Me(id, me) => {
+                if let Some(conn) = self.conn_mut(id) {
+                    conn.me = me;
+                }
+            }
+            Event::IdChanged(id, me) => {
+                if let Some(conn) = self.conn_mut(id) {
+                    conn.log.push(format!("Your ID is now {me}"));
+                    conn.me = me.clone();
+                    conn.my_id = Some(me);
+                }
+                self.persist();
+            }
         }
     }
 
-    pub fn connect(&mut self, arch: Arch, name: String, addr: String, key: String, listen: bool) {
+    pub fn connect(
+        &mut self,
+        arch: Arch,
+        name: String,
+        addr: String,
+        key: String,
+        listen: bool,
+        temporary: bool,
+    ) {
         if arch == Arch::WorstFlood
             && let Some(mesh) = self
                 .conns
@@ -200,12 +276,14 @@ impl Workspace {
         {
             let id = mesh.id;
             self.selected = Some(id);
+            let me = mesh.my_id.clone();
             let _ = self.commands.send(Command::Connect {
                 id,
                 arch,
                 addr,
                 key,
                 listen,
+                me,
             });
             return;
         }
@@ -217,8 +295,12 @@ impl Workspace {
         } else {
             name
         };
-        self.conns
-            .push(Connection::new(id, name, arch, addr.clone()));
+        let mut conn = Connection::new(id, name, arch, addr.clone());
+        conn.key = key.clone();
+        conn.listen = listen;
+        conn.temporary = temporary;
+        conn.me = self.me.clone();
+        self.conns.push(conn);
         self.selected = Some(id);
         let _ = self.commands.send(Command::Connect {
             id,
@@ -226,7 +308,66 @@ impl Workspace {
             addr,
             key,
             listen,
+            me: None,
         });
+        self.persist();
+    }
+
+    /// Opens the connection `id` again with what it was created with. Chats and logs are kept.
+    pub fn reconnect(&mut self, id: ConnId, cx: &mut Context<Self>) {
+        let Some(conn) = self.conn_mut(id) else { return };
+        if conn.status == Status::Connecting || conn.status == Status::Listening {
+            return;
+        }
+        conn.status = if conn.listen {Status::Listening} else {Status::Connecting};
+        conn.node = None;
+        conn.latency = None;
+        conn.log.push("Reconnecting".into());
+        let command = Command::Connect {
+            id,
+            arch: conn.arch,
+            addr: conn.addr.clone(),
+            key: conn.key.clone(),
+            listen: conn.listen,
+            me: conn.my_id.clone(),
+        };
+        self.selected = Some(id);
+        // ends whatever is left of the old session first
+        let _ = self.commands.send(Command::Close { id });
+        let sending = self.commands.send(command);
+
+        // refresh the UI after the send event finishes (asyncronously)
+        let _ = sending.and_then(|_| {
+            cx.notify();
+            Ok(())
+        });
+
+        // refresh as soon as we're done here (syncronously)
+        cx.notify();
+    }
+
+    pub fn close(&mut self, id: ConnId, cx: &mut Context<Self>) {
+        let _ = self.commands.send(Command::Close { id });
+        cx.notify();
+    }
+
+    pub fn remove(&mut self, id: ConnId, cx: &mut Context<Self>) {
+        let _ = self.commands.send(Command::Close { id });
+        self.conns.retain(|c| c.id != id);
+        if self.selected == Some(id) {
+            self.selected = None;
+        }
+        self.persist();
+        cx.notify();
+    }
+
+    /// Saved connections survive a restart, temporary ones do not.
+    pub fn set_temporary(&mut self, id: ConnId, temporary: bool, cx: &mut Context<Self>) {
+        if let Some(conn) = self.conn_mut(id) {
+            conn.temporary = temporary;
+        }
+        self.persist();
+        cx.notify();
     }
 
     pub fn open_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -234,13 +375,78 @@ impl Workspace {
             cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
         };
         self.sheet = Some(Sheet {
+            editing: None,
             arch: Arch::Shout,
             listen: false,
+            temporary: true,
             name: input("Optional", cx, window),
             addr: input("127.0.0.1:7777", cx, window),
             key: input("Shared out of band", cx, window),
             error: None,
         });
+        cx.notify();
+    }
+
+    /// The connect sheet, filled with what connection `id` has now.
+    pub fn edit_sheet(&mut self, id: ConnId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(conn) = self.conns.iter().find(|c| c.id == id).cloned() else {
+            return;
+        };
+        self.open_sheet(window, cx);
+        if let Some(sheet) = &mut self.sheet {
+            sheet.editing = Some(id);
+            sheet.arch = conn.arch;
+            sheet.listen = conn.listen;
+            sheet.temporary = conn.temporary;
+            for (input, value) in [
+                (&sheet.name, conn.name),
+                (&sheet.addr, conn.addr),
+                (&sheet.key, conn.key),
+            ] {
+                input.update(cx, |input, cx| input.set_value(value, window, cx));
+            }
+        }
+        self.selected = Some(id);
+        cx.notify();
+    }
+
+    pub fn open_id_sheet(&mut self, id: ConnId, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self
+            .conns
+            .iter()
+            .find(|c| c.id == id)
+            .map(|c| c.me.clone())
+            .unwrap_or_default();
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Your new ID"));
+        input.update(cx, |input, cx| input.set_value(current, window, cx));
+        self.id_sheet = Some(IdSheet {
+            conn: id,
+            input,
+            error: None,
+        });
+        self.selected = Some(id);
+        cx.notify();
+    }
+
+    /// Asks the Node for the ID. The Node has the last word: its answer is shown in the log.
+    pub fn submit_id_sheet(&mut self, cx: &mut Context<Self>) {
+        let Some(sheet) = &mut self.id_sheet else { return };
+        let new_id = sheet.input.read(cx).value().trim().to_string();
+        let online = self
+            .conns
+            .iter()
+            .find(|c| c.id == sheet.conn)
+            .is_some_and(|c| c.status == Status::Online);
+
+        if let Err(reason) = check_id(&new_id) {
+            sheet.error = Some(reason.into());
+        } else if !online {
+            sheet.error = Some("Connect first, the Node has to accept the ID".into());
+        } else {
+            let id = sheet.conn;
+            self.id_sheet = None;
+            let _ = self.commands.send(Command::SetId { id, new_id });
+        }
         cx.notify();
     }
 
@@ -255,9 +461,28 @@ impl Workspace {
         } else if key.is_empty() {
             sheet.error = Some("Without a key, the MAC proves nothing".into());
         } else {
-            let (arch, listen) = (sheet.arch, sheet.listen);
+            let (arch, listen, temporary, editing) =
+                (sheet.arch, sheet.listen, sheet.temporary, sheet.editing);
             self.sheet = None;
-            self.connect(arch, name, addr, key, listen);
+            match editing {
+                Some(id) => {
+                    if let Some(conn) = self.conn_mut(id) {
+                        conn.name = if name.trim().is_empty() {
+                            default_name(arch, &addr)
+                        } else {
+                            name
+                        };
+                        conn.arch = arch;
+                        conn.addr = addr;
+                        conn.key = key;
+                        conn.listen = listen;
+                        conn.temporary = temporary;
+                    }
+                    self.persist();
+                    self.reconnect(id, cx);
+                }
+                None => self.connect(arch, name, addr, key, listen, temporary),
+            }
         }
         cx.notify();
     }
@@ -317,11 +542,12 @@ impl Workspace {
         if let Some(id) = self.selected.take() {
             let _ = self.commands.send(Command::Close { id });
             self.conns.retain(|c| c.id != id);
+            self.persist();
         }
     }
 
     pub fn copy_id(&self, window: &mut Window, cx: &mut Context<Self>) {
-        crate::ui::copy(self.me.clone(), window, cx);
+        crate::ui::copy(self.current_me(), window, cx);
     }
 
     pub fn totals(&self) -> (usize, usize, usize) {
@@ -329,6 +555,19 @@ impl Workspace {
         let sent = self.conns.iter().map(|c| c.sent).sum();
         let received = self.conns.iter().map(|c| c.received).sum();
         (online, sent, received)
+    }
+}
+
+/// What the Node accepts at most: the ID is padded to this many bytes, so a longer one would be cut.
+fn check_id(id: &str) -> Result<(), &'static str> {
+    if id.is_empty() {
+        Err("Enter an ID")
+    } else if id.len() > lib::USER_ID_SIZE {
+        Err("An ID has at most 32 characters")
+    } else if !id.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        Err("An ID is printable ASCII, without spaces")
+    } else {
+        Ok(())
     }
 }
 

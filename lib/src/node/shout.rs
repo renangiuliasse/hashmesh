@@ -28,7 +28,7 @@ use crate::{
     client::{ClientMessage, p2p::UserID},
     node::{NodeAckResponse, NodeMessage, NodeSettings, RateLimiter, process_user_handshake},
     payload::EncryptedPayload,
-    session::{Outbox, encode, lock, recv_message, spawn_writer},
+    session::{MAX_STRIKES, Outbox, encode, lock, recv_message, spawn_writer},
 };
 
 struct Inner {
@@ -88,7 +88,7 @@ impl ShoutNode {
         let Message::ClientMessage(ClientMessage::ClientDefaultHandshake(handshake)) = first else {
             return Err(Error::new(InvalidData, "Expected a default handshake"));
         };
-        let user_id = handshake.get_own_id();
+        let mut user_id = handshake.get_own_id();
 
         let ack = NodeAckResponse::new(settings.clone());
         process_user_handshake(&mut stream, handshake, ack, |_| self.admit(&user_id)).await?;
@@ -100,13 +100,36 @@ impl ShoutNode {
             return Ok(());
         }
 
+        let mut strikes = 0;
         while let Ok(message) = recv_message(&mut reader).await {
-            if let Message::ClientMessage(ClientMessage::ClientShout(payload)) = message {
-                match self.check(&user_id, &payload) {
-                    Ok(()) => self.broadcast(&user_id, *payload),
-                    Err(reason) => {
-                        let _ = outbox.try_send(encode(&NodeMessage::denial(reason))?);
+            let denied = match message {
+                Message::ClientMessage(ClientMessage::ClientShout(payload)) => {
+                    match self.check(&user_id, &payload) {
+                        Ok(()) => {
+                            self.broadcast(&user_id, *payload);
+                            None
+                        }
+                        Err(reason) => Some(reason),
                     }
+                }
+                Message::ClientMessage(ClientMessage::ClientSetId(new_id)) => {
+                    match self.rename(&user_id, new_id, &outbox) {
+                        Ok(()) => {
+                            user_id = new_id;
+                            let ok = Message::NodeMessage(NodeMessage::IdChanged(new_id));
+                            let _ = outbox.try_send(encode(&ok)?);
+                            None
+                        }
+                        Err(reason) => Some(reason),
+                    }
+                }
+                _ => Some("Unexpected message"),
+            };
+            if let Some(reason) = denied {
+                let _ = outbox.try_send(encode(&NodeMessage::denial(reason))?);
+                strikes += 1;
+                if strikes >= MAX_STRIKES {
+                    break;
                 }
             }
         }
@@ -125,6 +148,23 @@ impl ShoutNode {
             Some(max) if users.len() >= max as usize => Err("This Node is full".to_string()),
             _ => Ok(()),
         }
+    }
+
+    /// Gives the user `old` the ID `new`, if the Node accepts it and nobody else has it.
+    fn rename(&self, old: &UserID, new: UserID, outbox: &Outbox) -> Result<(), &'static str> {
+        self.inner.settings.check_user_id(&new)?;
+        let mut users = lock(&self.inner.users);
+        if new == *old {
+            return Ok(());
+        }
+        if users.contains_key(&new) {
+            return Err("A user with this ID is already connected");
+        }
+        users.remove(old);
+        users.insert(new, outbox.clone());
+        drop(users);
+        lock(&self.inner.limiter).forget(old);
+        Ok(())
     }
 
     fn register(&self, id: UserID, outbox: Outbox) -> bool {

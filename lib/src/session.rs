@@ -25,6 +25,8 @@ use crate::{BUFFER_DEFAULT_SIZE, Message};
 
 /// Biggest frame accepted. It must fit under [BUFFER_DEFAULT_SIZE].
 pub const FRAME_MAX_SIZE: usize = BUFFER_DEFAULT_SIZE;
+/// How many unexpected or invalid messages a Node tolerates from a user before it disconnects it.
+pub const MAX_STRIKES: u32 = 5;
 /// How many serialized messages may wait on a connection before new ones are dropped.
 pub const OUTBOX_CAPACITY: usize = 256;
 

@@ -155,7 +155,7 @@ mod node_handshake_failure_tests {
     async fn node_denies_user_ids_that_break_the_format_rule() {
         let (_node, addr) = shout_node(NodeSettings::new(NodeArch::Shout)).await;
 
-        let bad_user = User::new().change_id("definitely not a uuid v7".into());
+        let bad_user = User::new().change_id("definitely-not-a-uuid-v7".into());
         let (mut stream, answer) = handshake(&addr, &bad_user, Arch::Shout).await;
         let Message::NodeMessage(NodeMessage::Denial(denial)) = answer else {
             panic!("expected a denial, got {answer:?}");

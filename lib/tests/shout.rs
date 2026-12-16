@@ -218,3 +218,75 @@ async fn shout_node_only_serves_shout() {
         "an invalid rule must be refused up front"
     );
 }
+
+mod set_id {
+    use super::*;
+    use lib::{client::ClientMessage, session::send_message};
+
+    fn id_of(text: &str) -> [u8; lib::USER_ID_SIZE] {
+        let mut id = [0u8; lib::USER_ID_SIZE];
+        id[..text.len()].copy_from_slice(text.as_bytes());
+        id
+    }
+
+    async fn set_id(stream: &mut tokio::net::TcpStream, id: [u8; lib::USER_ID_SIZE]) -> Message {
+        send_message(stream, &Message::ClientMessage(ClientMessage::ClientSetId(id)))
+            .await
+            .unwrap();
+        recv(stream).await
+    }
+
+    #[tokio::test]
+    async fn node_changes_the_id_of_a_user() {
+        let (_node, addr) = start(settings().with_userid_format_rule("^[a-z]{3,8}$")).await;
+        let mut alice = join(&addr, &User::new().change_id("alice".into()), Arch::Shout).await;
+        let answer = set_id(&mut alice, id_of("alicia")).await;
+        assert_eq!(
+            answer,
+            Message::NodeMessage(NodeMessage::IdChanged(id_of("alicia")))
+        );
+        // the old ID is free again, the new one is taken
+        let _second = join(&addr, &User::new().change_id("alice".into()), Arch::Shout).await;
+        let mut bob = join(&addr, &User::new().change_id("bob".into()), Arch::Shout).await;
+        let Message::NodeMessage(NodeMessage::Denial(_)) = set_id(&mut bob, id_of("alicia")).await
+        else {
+            panic!("a taken ID must be denied");
+        };
+    }
+
+    #[tokio::test]
+    async fn node_denies_invalid_ids() {
+        let (_node, addr) = start(settings().with_userid_format_rule("^[a-z]{3,8}$")).await;
+        let mut nul_inside = id_of("ab");
+        nul_inside[5] = b'c';
+        for bad in [
+            [0u8; lib::USER_ID_SIZE],
+            nul_inside,
+            id_of("has space"),
+            id_of("ALICE"),
+            id_of("toolongforthisrule"),
+            id_of("caf\u{e9}"),
+        ] {
+            // every denial is a strike, so each ID gets its own user
+            let mut alice = join(&addr, &User::new().change_id("alice".into()), Arch::Shout).await;
+            let Message::NodeMessage(NodeMessage::Denial(_)) = set_id(&mut alice, bad).await
+            else {
+                panic!("{bad:?} must be denied");
+            };
+            drop(alice);
+            eventually("alice leaves", || _node.user_count() == 0).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn node_disconnects_users_that_keep_sending_garbage() {
+        let (node, addr) = start(settings()).await;
+        let mut user = join(&addr, &User::new(), Arch::Shout).await;
+        for _ in 0..lib::session::MAX_STRIKES {
+            send_message(&mut user, &Message::ClientMessage(ClientMessage::ClientAck))
+                .await
+                .unwrap();
+        }
+        eventually("the user is dropped", || node.user_count() == 0).await;
+    }
+}

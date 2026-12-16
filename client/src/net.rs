@@ -44,6 +44,13 @@ pub enum Command {
         addr: String,
         key: String,
         listen: bool,
+        /// ID to join with, a random one is used when `None`.
+        me: Option<String>,
+    },
+    /// Asks the Node of the connection to give this user a new ID.
+    SetId {
+        id: ConnId,
+        new_id: String,
     },
     Send {
         id: ConnId,
@@ -67,13 +74,17 @@ pub enum Event {
     Peers(ConnId, Vec<String>),
     Latency(ConnId, Duration),
     Log(ConnId, String),
+    /// The ID this connection joins with.
+    Me(ConnId, String),
+    /// The Node accepted a new ID for this user.
+    IdChanged(ConnId, String),
 }
 
 type Events = UnboundedSender<Event>;
 
-struct Outgoing {
-    text: String,
-    dest: String,
+enum Outgoing {
+    Text { text: String, dest: String },
+    SetId(String),
 }
 
 struct Session {
@@ -119,10 +130,13 @@ async fn run(user_id: String, mut commands: UnboundedReceiver<Command>, events: 
                 arch: Arch::WorstFlood,
                 addr,
                 key,
+                me,
                 ..
             } => {
                 if mesh.is_none() {
-                    match open_mesh(id, &user_id, key, &events).await {
+                    let me = me.unwrap_or_else(|| user_id.clone());
+                    let _ = events.send(Event::Me(id, me.clone()));
+                    match open_mesh(id, &me, key, &events).await {
                         Ok(m) => mesh = Some(m),
                         Err(e) => {
                             let _ = events.send(Event::Status(id, Status::Failed(e.to_string())));
@@ -142,10 +156,16 @@ async fn run(user_id: String, mut commands: UnboundedReceiver<Command>, events: 
                 addr,
                 key,
                 listen,
+                me,
             } => {
                 let (outbox, rx) = mpsc::unbounded_channel();
                 let events = events.clone();
-                let me = user(&user_id);
+                let me = me.unwrap_or_else(|| user_id.clone());
+                let _ = events.send(Event::Me(id, me.clone()));
+                let me = user(&me);
+                if listen {
+                    let _ = events.send(Event::Status(id, Status::Listening));
+                }
                 let task = tokio::spawn(async move {
                     let result = match arch {
                         Arch::P2P => p2p_session(id, addr, key, listen, me, rx, &events).await,
@@ -161,7 +181,7 @@ async fn run(user_id: String, mut commands: UnboundedReceiver<Command>, events: 
             }
             Command::Send { id, text, dest } => {
                 if let Some(session) = sessions.get(&id) {
-                    let _ = session.outbox.send(Outgoing { text, dest });
+                    let _ = session.outbox.send(Outgoing::Text { text, dest });
                 } else if let Some(mesh) = mesh.as_ref().filter(|m| m.id == id) {
                     let (message, mac) = seal(&mesh.key, &text);
                     let handed = mesh.peer.send(
@@ -176,6 +196,17 @@ async fn run(user_id: String, mut commands: UnboundedReceiver<Command>, events: 
                     let _ = events.send(Event::Log(id, note));
                 }
             }
+            Command::SetId { id, new_id } => match sessions.get(&id) {
+                Some(session) => {
+                    let _ = session.outbox.send(Outgoing::SetId(new_id));
+                }
+                None => {
+                    let _ = events.send(Event::Log(
+                        id,
+                        "Can't change the ID: this connection has no Node session".into(),
+                    ));
+                }
+            },
             Command::Ping { id, addr } => {
                 let events = events.clone();
                 tokio::spawn(async move { ping(id, addr, &events).await });
@@ -263,6 +294,9 @@ async fn node_session(
                         let bubble = open(&key, &payload.encrypted_message, &payload.mac);
                         let _ = events.send(Event::Incoming(id, bubble));
                     }
+                    Message::NodeMessage(NodeMessage::IdChanged(new_id)) => {
+                        let _ = events.send(Event::IdChanged(id, id_to_string(&new_id)));
+                    }
                     Message::NodeMessage(NodeMessage::Denial(denial)) => {
                         let _ = events.send(Event::Log(id, format!("Node refused: {denial}")));
                     }
@@ -281,12 +315,23 @@ async fn node_session(
         tokio::select! {
             out = outbox.recv() => {
                 let Some(out) = out else { return Ok(()) };
-                let (message, mac) = seal(&key, &out.text);
+                let (text, dest) = match out {
+                    Outgoing::Text { text, dest } => (text, dest),
+                    Outgoing::SetId(new_id) => {
+                        let request = ClientMessage::ClientSetId(fix_byte_buffer(
+                            new_id.as_bytes(),
+                            USER_ID_SIZE,
+                        ));
+                        send_message(&mut writer, &Message::ClientMessage(request)).await?;
+                        continue;
+                    }
+                };
+                let (message, mac) = seal(&key, &text);
                 let client_message = match arch {
                     Arch::Neighbour => ClientMessage::build_routed(
                         message,
                         mac,
-                        fix_byte_buffer(out.dest.trim().as_bytes(), USER_ID_SIZE),
+                        fix_byte_buffer(dest.trim().as_bytes(), USER_ID_SIZE),
                     ),
                     _ => ClientMessage::build_shout(message, mac),
                 };
@@ -340,7 +385,8 @@ async fn p2p_session(
         tokio::select! {
             out = outbox.recv() => {
                 let Some(out) = out else { return Ok(()) };
-                let (message, mac) = seal(&key, &out.text);
+                let Outgoing::Text { text, .. } = out else { continue };
+                let (message, mac) = seal(&key, &text);
                 p2p_send_encrypted_message(&mut stream, user(&me.id_string()), message, mac).await?;
             }
             ready = stream.readable() => {
@@ -526,6 +572,7 @@ mod tests {
                 addr: addr.clone(),
                 key: "k".into(),
                 listen: false,
+                me: None,
             })
             .unwrap();
             wait_for(rx, &rt, |e| matches!(e, Event::Status(1, Status::Online)));
@@ -592,6 +639,7 @@ mod tests {
                 addr: addr.clone(),
                 key: "k".into(),
                 listen: false,
+                me: None,
             })
             .unwrap();
             wait_for(rx, &rt, |e| matches!(e, Event::Status(1, Status::Online)));
@@ -624,6 +672,7 @@ mod tests {
             addr: addr.clone(),
             key: "k".into(),
             listen: true,
+            me: None,
         })
         .unwrap();
         wait_for(&mut host_events, &rt, |e| matches!(e, Event::Log(1, _)));
@@ -634,6 +683,7 @@ mod tests {
                 addr,
                 key: "k".into(),
                 listen: false,
+                me: None,
             })
             .unwrap();
         wait_for(&mut guest_events, &rt, |e| {
@@ -673,6 +723,7 @@ mod tests {
             addr: "127.0.0.1:1".into(),
             key: "k".into(),
             listen: false,
+            me: None,
         })
         .unwrap();
         wait_for(&mut rx, &rt, |e| {

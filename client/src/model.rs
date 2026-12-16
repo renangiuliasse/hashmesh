@@ -13,6 +13,12 @@ pub enum Arch {
 }
 
 impl Arch {
+    pub fn from_label(label: &str) -> Option<Arch> {
+        Arch::ALL
+            .into_iter()
+            .find(|a| a.label().eq_ignore_ascii_case(label))
+    }
+
     pub const ALL: [Arch; 4] = [Arch::P2P, Arch::WorstFlood, Arch::Shout, Arch::Neighbour];
 
     pub fn label(self) -> &'static str {
@@ -52,6 +58,7 @@ impl Arch {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Status {
     Connecting,
+    Listening,
     Online,
     Failed(String),
     Closed,
@@ -64,6 +71,7 @@ impl Status {
             Status::Online => "Online",
             Status::Failed(_) => "Error",
             Status::Closed => "Closed",
+            Status::Listening => "Listening"
         }
     }
 }
@@ -90,6 +98,16 @@ pub struct Connection {
     pub latency: Option<Duration>,
     pub sent: usize,
     pub received: usize,
+    /// Shared key, kept so the connection can be reopened.
+    pub key: String,
+    /// P2P only: wait for the peer instead of dialing it.
+    pub listen: bool,
+    /// Temporary connections live in memory only and are never written to disk.
+    pub temporary: bool,
+    /// The ID this connection is currently using (empty until it connects).
+    pub me: String,
+    /// The ID asked for by the user, used in every handshake of this connection. `None` is the default ID.
+    pub my_id: Option<String>,
 }
 
 impl Connection {
@@ -107,6 +125,11 @@ impl Connection {
             latency: None,
             sent: 0,
             received: 0,
+            key: String::new(),
+            listen: false,
+            temporary: true,
+            me: String::new(),
+            my_id: None,
         }
     }
 

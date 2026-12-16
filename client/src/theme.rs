@@ -78,6 +78,7 @@ pub fn status(status: &Status) -> Hsla {
     match status {
         Status::Online => green(),
         Status::Connecting => orange(),
+        Status::Listening => orange(),
         Status::Failed(_) => red(),
         Status::Closed => gray(),
     }

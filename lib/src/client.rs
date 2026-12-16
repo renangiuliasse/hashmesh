@@ -203,6 +203,9 @@ pub enum ClientMessage {
     /// Reason why a peer denied or failed a P2P handshake.
     ClientDenial(DenialReasonMessage),
 
+    /// Asks the Node to change the ID of this user. Answered with [crate::node::NodeMessage::IdChanged] or a denial.
+    ClientSetId(UserID),
+
     /// `{ encrypted_msg, MAC }`, a user shouting a message through a Shout Node.
     ClientShout(Box<EncryptedPayload>),
     /// `{ encrypted_msg, MAC, dest }`, a user posting a message to a Neighbour Node.
