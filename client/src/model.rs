@@ -140,6 +140,35 @@ impl Connection {
     }
 }
 
+/// The settings of a Node, one line each, as the Node announced them.
+pub fn describe(node: &NodeSettings) -> Vec<String> {
+    vec![
+        format!("architecture: {}", node.architecture),
+        format!("rate_limit: {}", node.rate_limit),
+        format!(
+            "user_count: {}",
+            node.user_count.map_or("unlimited".into(), |n| n.to_string())
+        ),
+        format!("timeout: {}", node.timeout),
+        format!("userid_format_rule: {}", node.userid_format_rule),
+        format!("max_message_length: {}", node.max_message_length),
+    ]
+}
+
+/// What a Node enforces now that it didn't before, one line per setting that differs.
+pub fn differences(old: &NodeSettings, new: &NodeSettings) -> Vec<String> {
+    describe(old)
+        .into_iter()
+        .zip(describe(new))
+        .filter(|(before, after)| before != after)
+        .map(|(before, after)| {
+            let (name, before) = before.split_once(": ").unwrap_or(("", &before));
+            let after = after.split_once(": ").map_or(after.as_str(), |(_, a)| a);
+            format!("{name}: {before} → {after}")
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Filter {
     All,
@@ -281,5 +310,22 @@ mod tests {
 
         let flood = conn(2, "y", Arch::WorstFlood, Status::Online);
         assert!(check_outgoing(&flood, "hi", "").is_err());
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+    use lib::NodePossibleArchitecture;
+
+    #[test]
+    fn only_the_settings_that_changed_are_reported() {
+        let old = NodeSettings::new(NodePossibleArchitecture::Shout);
+        let new = old.clone().with_rate_limit(3).with_user_count(10);
+        assert_eq!(
+            differences(&old, &new),
+            vec!["rate_limit: 0 → 3", "user_count: unlimited → 10"]
+        );
+        assert!(differences(&old, &old).is_empty());
     }
 }

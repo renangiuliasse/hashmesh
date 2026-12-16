@@ -301,3 +301,37 @@ async fn neighbour_node_only_serves_neighbour() {
         NodePossibleArchitecture::Neighbour
     );
 }
+
+#[tokio::test]
+async fn reload_disconnects_users_but_keeps_pairings() {
+    use lib::node::DEFAULT_RELOAD_NOTICE;
+
+    let (a, a_addr) = start(settings()).await;
+    let (b, _b_addr) = start(settings()).await;
+    a.pair_with(_b_addr.clone()).await.unwrap();
+    eventually("the nodes to pair", || {
+        a.neighbour_count() == 1 && b.neighbour_count() == 1
+    })
+    .await;
+
+    let mut user = join(&a_addr, &User::new(), Arch::Neighbour).await;
+    assert!(
+        a.reload(settings().with_rate_limit(3), DEFAULT_RELOAD_NOTICE)
+            .unwrap()
+    );
+    let Message::NodeMessage(NodeMessage::Disconnect(reason)) = recv(&mut user).await else {
+        panic!("expected a disconnect notice");
+    };
+    assert_eq!(reason.reason(), DEFAULT_RELOAD_NOTICE);
+    eventually("the user to be gone", || a.local_user_count() == 0).await;
+    assert_eq!(a.neighbour_count(), 1);
+    assert_eq!(a.settings().rate_limit, 3);
+
+    // no change, nobody is disconnected
+    let _user = join(&a_addr, &User::new(), Arch::Neighbour).await;
+    assert!(
+        !a.reload(settings().with_rate_limit(3), DEFAULT_RELOAD_NOTICE)
+            .unwrap()
+    );
+    assert_eq!(a.local_user_count(), 1);
+}

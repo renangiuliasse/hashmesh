@@ -31,6 +31,7 @@ use tokio::{
     time::timeout,
 };
 
+use self::log::{NodeLog, quoted};
 use crate::{
     BUFFER_DEFAULT_SIZE, DenialReasonMessage, MESSAGE_MAX_SIZE, Message, NodePossibleArchitecture,
     Ping, SoftwareVersion,
@@ -39,11 +40,14 @@ use crate::{
     session::{recv_message, send_message},
 };
 
+pub mod log;
 pub mod neighbour;
 pub mod shout;
 
 /// UUID v7 (without hyphens), the default rule that User IDs have to follow.
 pub const DEFAULT_USERID_FORMAT_RULE: &str = "^[0-9a-f]{12}7[0-9a-f]{3}[89ab][0-9a-f]{15}$";
+/// What users are told when a Node disconnects them because its settings changed.
+pub const DEFAULT_RELOAD_NOTICE: &str = "Node changed its settings/rules. Please reconnect";
 /// The status a Node answers a Node-to-Node handshake with when it is accepted.
 pub const NODE_HANDSHAKE_OK: &str = "ok";
 
@@ -123,8 +127,12 @@ impl NodeSettings {
         Duration::from_secs(u64::from(self.timeout.max(1)))
     }
 
+    pub(crate) fn rate_interval(&self) -> Duration {
+        Duration::from_secs(u64::from(self.rate_limit))
+    }
+
     pub(crate) fn rate_limiter(&self) -> RateLimiter {
-        RateLimiter::new(Duration::from_secs(u64::from(self.rate_limit)))
+        RateLimiter::new(self.rate_interval())
     }
 
     /// Strictly checks a user ID, returning the reason it is refused. An ID is only accepted when it:
@@ -236,6 +244,8 @@ pub enum NodeMessage {
     SupportedTypes(SupportedTypes),
     /// Denial (or failure) of a handshake or of a message, with the reason.
     Denial(DenialReasonMessage),
+    /// The Node is ending the session of this user, with the reason. Unlike a [NodeMessage::Denial], nothing follows it.
+    Disconnect(DenialReasonMessage),
 
     /// `{ version, type }` Node-to-Node handshake.
     NodeHandshake(NodeHandshake),
@@ -259,6 +269,11 @@ impl NodeMessage {
     pub fn denial(reason: impl Into<String>) -> Message {
         Message::NodeMessage(NodeMessage::Denial(DenialReasonMessage::new(reason)))
     }
+
+    /// The last thing a Node tells a user it is about to disconnect.
+    pub fn disconnect(reason: impl Into<String>) -> Message {
+        Message::NodeMessage(NodeMessage::Disconnect(DenialReasonMessage::new(reason)))
+    }
 }
 
 /// Allows a key (a user) one message per `interval`.
@@ -276,6 +291,11 @@ impl RateLimiter {
     }
 
     /// Returns whether `id` may send a message at `now`, registering it if so.
+    /// Changes the interval, the time every user last sent a message is kept.
+    pub fn set_interval(&mut self, interval: Duration) {
+        self.interval = interval;
+    }
+
     pub fn check(&mut self, id: UserID, now: Instant) -> bool {
         if self.interval.is_zero() {
             return true;
@@ -387,11 +407,25 @@ async fn deny<'a>(
 /// Answers a single ping received on `socket` with the types this Node supports. Datagrams that
 /// are not pings are ignored (an [InvalidData] error is returned).
 pub async fn handle_ping(socket: &UdpSocket, settings: &NodeSettings) -> Result<(), Error> {
+    handle_ping_logged(socket, settings, &NodeLog::default()).await
+}
+
+/// Same as [handle_ping], writing to the `log` of the Node.
+pub async fn handle_ping_logged(
+    socket: &UdpSocket,
+    settings: &NodeSettings,
+    log: &NodeLog,
+) -> Result<(), Error> {
     let mut buf = [0u8; BUFFER_DEFAULT_SIZE];
     let (read, from) = socket.recv_from(&mut buf).await?;
 
     match Message::deserialize(&buf[..read])? {
-        Message::ClientMessage(ClientMessage::Ping(_)) => {
+        Message::ClientMessage(ClientMessage::Ping(ping)) => {
+            log.info(format_args!(
+                "ping from {from}: version {:?}, peer {}",
+                ping.version,
+                quoted(&ping.peer)
+            ));
             let answer = Message::NodeMessage(NodeMessage::SupportedTypes(SupportedTypes {
                 types: vec![settings.architecture],
             }));
@@ -409,8 +443,17 @@ pub async fn handle_ping(socket: &UdpSocket, settings: &NodeSettings) -> Result<
 
 /// Answers pings forever, ignoring whatever else arrives. Only returns on a socket error.
 pub async fn serve_ping(socket: UdpSocket, settings: NodeSettings) -> Result<(), Error> {
+    serve_ping_logged(socket, settings, NodeLog::default()).await
+}
+
+/// Same as [serve_ping], writing to the `log` of the Node.
+pub async fn serve_ping_logged(
+    socket: UdpSocket,
+    settings: NodeSettings,
+    log: NodeLog,
+) -> Result<(), Error> {
     loop {
-        match handle_ping(&socket, &settings).await {
+        match handle_ping_logged(&socket, &settings, &log).await {
             Err(e) if e.kind() != InvalidData => return Err(e),
             _ => {}
         }

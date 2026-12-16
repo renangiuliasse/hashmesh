@@ -78,6 +78,8 @@ pub enum Event {
     Me(ConnId, String),
     /// The Node accepted a new ID for this user.
     IdChanged(ConnId, String),
+    /// The Node ended the session on its own, with the reason it gave.
+    Disconnected(ConnId, String),
 }
 
 type Events = UnboundedSender<Event>;
@@ -267,7 +269,8 @@ async fn node_session(
         Message::NodeMessage(NodeMessage::SupportedTypes(supported)) => {
             let types: Vec<String> = supported.types.iter().map(|t| t.to_string()).collect();
             return Err(Error::other(format!(
-                "This node only serves {}",
+                "Client wants {}, Node serves {}",
+                arch.label(),
                 types.join(", ")
             )));
         }
@@ -293,6 +296,11 @@ async fn node_session(
                     Message::NodeMessage(NodeMessage::Delivery(payload)) => {
                         let bubble = open(&key, &payload.encrypted_message, &payload.mac);
                         let _ = events.send(Event::Incoming(id, bubble));
+                    }
+                    Message::NodeMessage(NodeMessage::Disconnect(reason)) => {
+                        let _ = events.send(Event::Disconnected(id, reason.reason().to_string()));
+                        // the session is over, and it ended well: the connection is simply Closed
+                        return Ok(());
                     }
                     Message::NodeMessage(NodeMessage::IdChanged(new_id)) => {
                         let _ = events.send(Event::IdChanged(id, id_to_string(&new_id)));
@@ -549,6 +557,46 @@ mod tests {
             .await
             .expect("event did not arrive")
         });
+    }
+
+    #[test]
+    fn a_node_that_reloads_disconnects_the_client_with_its_reason() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (addr, node) = rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let node = ShoutNode::new(NodeSettings::new(NodePossibleArchitecture::Shout)).unwrap();
+            let serving = node.clone();
+            tokio::spawn(async move { serving.serve(listener).await });
+            (addr, node)
+        });
+
+        let (tx, mut events) = start(User::new().id_string());
+        tx.send(Command::Connect {
+            id: 1,
+            arch: Arch::Shout,
+            addr,
+            key: "k".into(),
+            listen: false,
+            me: None,
+        })
+        .unwrap();
+        wait_for(&mut events, &rt, |e| matches!(e, Event::Status(1, Status::Online)));
+
+        let settings = NodeSettings::new(NodePossibleArchitecture::Shout).with_rate_limit(7);
+        assert!(node.reload(settings, "rules changed").unwrap());
+
+        let mut reason = None;
+        wait_for(&mut events, &rt, |e| match e {
+            Event::Disconnected(1, why) => {
+                reason = Some(why.clone());
+                true
+            }
+            _ => false,
+        });
+        assert_eq!(reason.as_deref(), Some("rules changed"));
+        // it ended well, so it is Closed and not Failed
+        wait_for(&mut events, &rt, |e| matches!(e, Event::Status(1, Status::Closed)));
     }
 
     #[test]

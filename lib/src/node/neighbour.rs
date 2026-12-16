@@ -23,6 +23,7 @@ use std::{
 
 use tokio::{
     net::{TcpListener, TcpStream},
+    sync::broadcast,
     time::timeout,
 };
 
@@ -30,7 +31,9 @@ use crate::{
     Message, NodePossibleArchitecture,
     client::{ClientMessage, p2p::UserID},
     node::{
-        NodeAckResponse, NodeHandshake, NodeMessage, NodeSettings, RateLimiter, UserAnnounce,
+        DEFAULT_RELOAD_NOTICE, NodeAckResponse, NodeHandshake, NodeMessage, NodeSettings,
+        RateLimiter, UserAnnounce,
+        log::{NodeLog, id_text, quoted},
         node_initiate_handshake, node_respond_handshake, process_user_handshake,
     },
     payload::{RoutedPayload, SeenCache},
@@ -64,8 +67,11 @@ struct State {
 }
 
 struct Inner {
-    settings: NodeSettings,
+    settings: Mutex<Arc<NodeSettings>>,
     state: Mutex<State>,
+    /// Reloads publish here the reason users are disconnected with.
+    notices: broadcast::Sender<Arc<str>>,
+    log: NodeLog,
 }
 
 /// A Node serving the Neighbour architecture. Cloning it gives another handle to the same Node.
@@ -90,14 +96,50 @@ impl NeighbourNode {
         };
         Ok(NeighbourNode {
             inner: Arc::new(Inner {
-                settings,
+                settings: Mutex::new(Arc::new(settings)),
                 state: Mutex::new(state),
+                notices: broadcast::channel(8).0,
+                log: NodeLog::default(),
             }),
         })
     }
 
-    pub fn settings(&self) -> &NodeSettings {
-        &self.inner.settings
+    /// The settings the Node enforces right now (a reload gives later calls other ones).
+    pub fn settings(&self) -> Arc<NodeSettings> {
+        lock(&self.inner.settings).clone()
+    }
+
+    /// The log of this Node, see [NodeLog].
+    pub fn log(&self) -> &NodeLog {
+        &self.inner.log
+    }
+
+    pub fn set_verbose(&self, on: bool) {
+        self.inner.log.set_verbose(on);
+    }
+
+    /// Changes the settings of the running Node. When they differ from the current ones, every user connected
+    /// to this Node is told `notice` and disconnected (users keep the settings they got in their handshake, so
+    /// they must join again to learn the new ones). Pairings with other Nodes stay. Returns whether anything changed.
+    pub fn reload(&self, mut new: NodeSettings, notice: &str) -> Result<bool, Error> {
+        new.architecture = NodePossibleArchitecture::Neighbour;
+        new.validate()?;
+        {
+            let mut current = lock(&self.inner.settings);
+            if **current == new {
+                return Ok(false);
+            }
+            lock(&self.inner.state)
+                .limiter
+                .set_interval(new.rate_interval());
+            *current = Arc::new(new);
+        }
+        self.inner.log.info(format_args!(
+            "settings reloaded, disconnecting {} user(s)",
+            self.local_user_count()
+        ));
+        let _ = self.inner.notices.send(Arc::from(notice));
+        Ok(true)
     }
 
     /// Users connected directly to this Node.
@@ -145,37 +187,77 @@ impl NeighbourNode {
 
     /// Reads the first message of a connection to tell whether it is a user or a Node, and serves it.
     pub async fn handle_connection(&self, mut stream: TcpStream) -> Result<(), Error> {
-        let first = timeout(
-            self.inner.settings.handshake_timeout(),
-            recv_message(&mut stream),
-        )
-        .await
-        .map_err(|_| Error::new(TimedOut, "Peer took too long to send its handshake"))??;
+        // subscribed before the settings are read, so a reload can't slip in between the two
+        let notices = self.inner.notices.subscribe();
+        let settings = self.settings();
+        let log = &self.inner.log;
+        let addr = stream
+            .peer_addr()
+            .map_or_else(|_| "unknown".to_string(), |a| a.to_string());
+        log.info(format_args!("{addr} connected"));
+
+        let first = timeout(settings.handshake_timeout(), recv_message(&mut stream))
+            .await
+            .map_err(|_| Error::new(TimedOut, "Peer took too long to send its handshake"))
+            .and_then(|read| read);
+        let first = match first {
+            Ok(first) => first,
+            Err(e) => {
+                log.info(format_args!(
+                    "{addr} dropped before its handshake: {}",
+                    quoted(&e.to_string())
+                ));
+                return Err(e);
+            }
+        };
 
         match first {
             Message::ClientMessage(ClientMessage::ClientDefaultHandshake(handshake)) => {
                 let user_id = handshake.get_own_id();
-                let ack = NodeAckResponse::new(self.inner.settings.clone());
-                process_user_handshake(&mut stream, handshake, ack, |_| self.admit(&user_id))
-                    .await?;
-                self.run_user(user_id, stream).await
+                log.info(format_args!(
+                    "{addr} handshake: version {:?}, wants {:?}, id {}",
+                    handshake.get_version(),
+                    handshake.get_target_type(),
+                    id_text(&user_id)
+                ));
+                let ack = NodeAckResponse::new(NodeSettings::clone(&settings));
+                if let Err(e) =
+                    process_user_handshake(&mut stream, handshake, ack, |_| self.admit(&user_id))
+                        .await
+                {
+                    log.info(format_args!(
+                        "{addr} handshake not accepted: {}",
+                        quoted(&e.to_string())
+                    ));
+                    return Err(e);
+                }
+                self.run_user(user_id, stream, addr, notices).await
             }
             Message::NodeMessage(NodeMessage::NodeHandshake(NodeHandshake {
                 version,
                 architecture,
             })) => {
+                log.info(format_args!(
+                    "{addr} Node handshake: version {version:?}, type {architecture:?}"
+                ));
                 let incoming = NodeHandshake {
                     version,
                     architecture,
                 };
                 node_respond_handshake(&mut stream, &incoming, NodePossibleArchitecture::Neighbour)
                     .await?;
+                log.info(format_args!("{addr} paired"));
                 self.run_neighbour(stream).await
             }
-            _ => Err(Error::new(
-                InvalidData,
-                "Expected a user or a Node handshake",
-            )),
+            _ => {
+                log.info(format_args!(
+                    "{addr} sent something that is not a handshake"
+                ));
+                Err(Error::new(
+                    InvalidData,
+                    "Expected a user or a Node handshake",
+                ))
+            }
         }
     }
 
@@ -184,7 +266,7 @@ impl NeighbourNode {
         if state.local_users.contains_key(id) {
             return Err("A user with this ID is already connected".to_string());
         }
-        match self.inner.settings.user_count {
+        match self.settings().user_count {
             Some(max) if state.local_users.len() >= max as usize => {
                 Err("This Node is full".to_string())
             }
@@ -192,22 +274,51 @@ impl NeighbourNode {
         }
     }
 
-    async fn run_user(&self, mut user_id: UserID, stream: TcpStream) -> Result<(), Error> {
+    async fn run_user(
+        &self,
+        mut user_id: UserID,
+        stream: TcpStream,
+        addr: String,
+        mut notices: broadcast::Receiver<Arc<str>>,
+    ) -> Result<(), Error> {
+        let log = &self.inner.log;
         let (mut reader, writer) = stream.into_split();
         let (outbox, _writer_task) = spawn_writer(writer);
 
         {
             let mut state = lock(&self.inner.state);
             if state.local_users.contains_key(&user_id) {
+                log.info(format_args!(
+                    "{addr} lost the race for id {}",
+                    id_text(&user_id)
+                ));
                 return Ok(());
             }
             state.local_users.insert(user_id, outbox.clone());
             state.known_users.insert(user_id, Reach::Local);
         }
         self.announce(user_id, None);
+        log.info(format_args!(
+            "{addr} joined as {} ({} local user(s) now)",
+            id_text(&user_id),
+            self.local_user_count()
+        ));
 
+        let started = Instant::now();
         let mut strikes = 0;
-        while let Ok(message) = recv_message(&mut reader).await {
+        let cause = loop {
+            let message = tokio::select! {
+                read = recv_message(&mut reader) => match read {
+                    Ok(message) => message,
+                    Err(_) => break "the peer closed the connection",
+                },
+                notice = notices.recv() => {
+                    let reason = notice.map_or_else(|_| DEFAULT_RELOAD_NOTICE.into(), |n| n.to_string());
+                    let _ = outbox.try_send(encode(&NodeMessage::disconnect(reason))?);
+                    break "the settings of the Node changed";
+                }
+            };
+
             let denied = match message {
                 Message::ClientMessage(ClientMessage::ClientRouted(payload)) => {
                     match self.check(&user_id, &payload) {
@@ -219,7 +330,17 @@ impl NeighbourNode {
                     }
                 }
                 Message::ClientMessage(ClientMessage::ClientSetId(new_id)) => {
-                    match self.rename(&user_id, new_id, &outbox) {
+                    let outcome = self.rename(&user_id, new_id, &outbox);
+                    log.info(format_args!(
+                        "{addr} asked to change its id {} -> {}: {}",
+                        id_text(&user_id),
+                        id_text(&new_id),
+                        match &outcome {
+                            Ok(()) => "accepted".to_string(),
+                            Err(reason) => format!("denied, {reason}"),
+                        }
+                    ));
+                    match outcome {
                         Ok(()) => {
                             user_id = new_id;
                             let ok = Message::NodeMessage(NodeMessage::IdChanged(new_id));
@@ -235,22 +356,32 @@ impl NeighbourNode {
                 let _ = outbox.try_send(encode(&NodeMessage::denial(reason))?);
                 strikes += 1;
                 if strikes >= MAX_STRIKES {
-                    break;
+                    let _ = outbox.try_send(encode(&NodeMessage::disconnect(
+                        "Too many invalid messages",
+                    ))?);
+                    break "too many invalid messages";
                 }
             }
-        }
+        };
 
-        let mut state = lock(&self.inner.state);
-        state.local_users.remove(&user_id);
-        state.known_users.remove(&user_id);
-        state.limiter.forget(&user_id);
+        {
+            let mut state = lock(&self.inner.state);
+            state.local_users.remove(&user_id);
+            state.known_users.remove(&user_id);
+            state.limiter.forget(&user_id);
+        }
+        log.info(format_args!(
+            "{addr} ({}) left after {}s: {cause}",
+            id_text(&user_id),
+            started.elapsed().as_secs()
+        ));
         Ok(())
     }
 
     /// Gives the local user `old` the ID `new`, if the Node accepts it and nobody it knows has it.
     /// Paired Nodes are told about the new ID (there is no way to tell them the old one is gone).
     fn rename(&self, old: &UserID, new: UserID, outbox: &Outbox) -> Result<(), &'static str> {
-        self.inner.settings.check_user_id(&new)?;
+        self.settings().check_user_id(&new)?;
         if new == *old {
             return Ok(());
         }
@@ -300,7 +431,7 @@ impl NeighbourNode {
                     }
                 }
                 NodeMessage::Route(payload)
-                    if payload.message_len() <= self.inner.settings.max_message_length as usize =>
+                    if payload.message_len() <= self.settings().max_message_length as usize =>
                 {
                     self.route(*payload, Some(id));
                 }
@@ -322,11 +453,10 @@ impl NeighbourNode {
         if len == 0 {
             return Err("Empty message");
         }
-        if len > self.inner.settings.max_message_length as usize {
+        if len > self.settings().max_message_length as usize {
             return Err("Message is longer than this Node's max_message_length");
         }
-        self.inner
-            .settings
+        self.settings()
             .check_user_id(&payload.dest_id)
             .map_err(|_| "Destination ID is not valid for this Node")?;
         if payload.dest_id == *sender {

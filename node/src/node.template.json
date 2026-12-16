@@ -6,5 +6,7 @@
   "timeout": 30,
   "userid_format_rule": "^[0-9a-f]{12}7[0-9a-f]{3}[89ab][0-9a-f]{15}$",
   "max_message_length": 2048,
-  "pair": []
+  "pair": [],
+  "verbose": false,
+  "reload_notice": "Node changed its settings/rules. Please reconnect"
 }

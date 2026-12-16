@@ -290,3 +290,110 @@ mod set_id {
         eventually("the user is dropped", || node.user_count() == 0).await;
     }
 }
+
+mod reload {
+    use super::*;
+    use lib::node::DEFAULT_RELOAD_NOTICE;
+
+    /// What the user is told before the connection ends.
+    async fn disconnect_reason(stream: &mut tokio::net::TcpStream) -> String {
+        let Message::NodeMessage(NodeMessage::Disconnect(reason)) = recv(stream).await else {
+            panic!("expected a disconnect notice");
+        };
+        reason.reason().to_string()
+    }
+
+    #[tokio::test]
+    async fn changed_settings_disconnect_users_with_the_notice() {
+        let (node, addr) = start(settings()).await;
+        let mut a = join(&addr, &User::new(), Arch::Shout).await;
+        let mut b = join(&addr, &User::new(), Arch::Shout).await;
+
+        assert!(node.reload(settings().with_rate_limit(5), DEFAULT_RELOAD_NOTICE).unwrap());
+        assert_eq!(disconnect_reason(&mut a).await, DEFAULT_RELOAD_NOTICE);
+        assert_eq!(disconnect_reason(&mut b).await, DEFAULT_RELOAD_NOTICE);
+        eventually("everybody to be gone", || node.user_count() == 0).await;
+        assert_eq!(node.settings().rate_limit, 5);
+
+        // the Node is still up, and tells new users what it enforces now
+        let (_stream, answer) = handshake(&addr, &User::new(), Arch::Shout).await;
+        let Message::NodeMessage(NodeMessage::NodeAckResponse(ack)) = answer else {
+            panic!("expected the settings, got {answer:?}");
+        };
+        assert_eq!(ack.get_config().rate_limit, 5);
+    }
+
+    #[tokio::test]
+    async fn the_notice_is_the_one_given() {
+        let (node, addr) = start(settings()).await;
+        let mut user = join(&addr, &User::new(), Arch::Shout).await;
+        node.reload(settings().with_timeout(9), "maintenance, back soon").unwrap();
+        assert_eq!(disconnect_reason(&mut user).await, "maintenance, back soon");
+    }
+
+    #[tokio::test]
+    async fn unchanged_settings_keep_everybody_connected() {
+        let (node, addr) = start(settings()).await;
+        let mut a = join(&addr, &User::new(), Arch::Shout).await;
+        let mut b = join(&addr, &User::new(), Arch::Shout).await;
+
+        assert!(!node.reload(settings(), DEFAULT_RELOAD_NOTICE).unwrap());
+        assert_eq!(node.user_count(), 2);
+        shout(&mut a, "still here", 1).await;
+        assert_eq!(text_of(&recv_delivery(&mut b).await.encrypted_message), "still here");
+    }
+
+    #[tokio::test]
+    async fn an_invalid_reload_changes_nothing() {
+        let (node, addr) = start(settings()).await;
+        let mut a = join(&addr, &User::new(), Arch::Shout).await;
+        let mut b = join(&addr, &User::new(), Arch::Shout).await;
+
+        assert!(node.reload(settings().with_userid_format_rule("("), "x").is_err());
+        assert!(node.reload(settings().with_timeout(0), "x").is_err());
+        assert_eq!(node.user_count(), 2);
+        shout(&mut a, "unaffected", 1).await;
+        assert_eq!(text_of(&recv_delivery(&mut b).await.encrypted_message), "unaffected");
+    }
+
+    #[tokio::test]
+    async fn new_rules_apply_to_the_next_handshake_and_message() {
+        let (node, addr) = start(settings()).await;
+        let old = User::new();
+        let _joined = join(&addr, &old, Arch::Shout).await;
+
+        node.reload(
+            settings().with_userid_format_rule("^[a-z]{3}$").with_max_message_length(4),
+            DEFAULT_RELOAD_NOTICE,
+        )
+        .unwrap();
+        eventually("the old user to be gone", || node.user_count() == 0).await;
+
+        // a UUID doesn't follow the new rule anymore
+        let (_stream, answer) = handshake(&addr, &old, Arch::Shout).await;
+        assert!(matches!(answer, Message::NodeMessage(NodeMessage::Denial(_))));
+
+        let mut a = join(&addr, &User::new().change_id("abc".into()), Arch::Shout).await;
+        let mut b = join(&addr, &User::new().change_id("def".into()), Arch::Shout).await;
+        shout(&mut a, "too long now", 1).await;
+        assert!(recv_denial(&mut a).await.contains("max_message_length"));
+        shout(&mut a, "ok", 2).await;
+        assert_eq!(text_of(&recv_delivery(&mut b).await.encrypted_message), "ok");
+    }
+
+    #[tokio::test]
+    async fn the_rate_limit_changes_without_forgetting_nobody() {
+        let (node, addr) = start(settings()).await;
+        let mut a = join(&addr, &User::new(), Arch::Shout).await;
+        node.reload(settings().with_rate_limit(60), DEFAULT_RELOAD_NOTICE).unwrap();
+        let _ = disconnect_reason(&mut a).await;
+        eventually("a to be gone", || node.user_count() == 0).await;
+
+        let mut a = join(&addr, &User::new(), Arch::Shout).await;
+        let mut b = join(&addr, &User::new(), Arch::Shout).await;
+        shout(&mut a, "one", 1).await;
+        let _ = recv_delivery(&mut b).await;
+        shout(&mut a, "two", 2).await;
+        assert!(recv_denial(&mut a).await.contains("Rate limit"));
+    }
+}

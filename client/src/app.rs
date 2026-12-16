@@ -1,6 +1,7 @@
 use gpui_kit::{
-    AppContext, Context, Entity, Subscription, Task, Window,
+    App, AppContext, Context, Entity, Subscription, Task, Window,
     base::input::{InputEvent, InputState},
+    component::{WindowExt, notification::Notification},
 };
 use lib::client::User;
 use tokio::sync::mpsc::UnboundedSender;
@@ -74,11 +75,11 @@ impl Workspace {
         let me = User::new().id_string();
         let (commands, mut events) = net::start(me.clone());
 
-        let pump = cx.spawn(async move |this, cx| {
+        let pump = cx.spawn_in(window, async move |this, cx| {
             while let Some(event) = events.recv().await {
                 if this
-                    .update(cx, |ws, cx| {
-                        ws.apply(event);
+                    .update_in(cx, |ws, window, cx| {
+                        ws.apply(event, window, cx);
                         cx.notify();
                     })
                     .is_err()
@@ -204,7 +205,7 @@ impl Workspace {
         model::visible(&self.conns, self.filter, &query)
     }
 
-    fn apply(&mut self, event: Event) {
+    fn apply(&mut self, event: Event, window: &mut Window, cx: &mut App) {
         match event {
             Event::Status(id, status) => {
                 if let Some(conn) = self.conn_mut(id) {
@@ -219,8 +220,26 @@ impl Workspace {
             }
             Event::Node(id, settings) => {
                 if let Some(conn) = self.conn_mut(id) {
+                    // a Node that changed its rules since the last time is worth knowing
+                    if let Some(before) = &conn.node {
+                        for line in model::differences(before, &settings) {
+                            conn.log.push(format!("Node setting changed: {line}"));
+                        }
+                    }
                     conn.node = Some(settings);
                 }
+            }
+            Event::Disconnected(id, reason) => {
+                if let Some(conn) = self.conn_mut(id) {
+                    conn.log
+                        .push(format!("Node disconnected this session: {reason}"));
+                    if let Some(node) = &conn.node {
+                        conn.log.push("Node settings were:".into());
+                        conn.log
+                            .extend(model::describe(node).into_iter().map(|l| format!("  {l}")));
+                    }
+                }
+                window.push_notification(Notification::warning(reason), cx);
             }
             Event::Incoming(id, bubble) => {
                 if let Some(conn) = self.conn_mut(id) {
@@ -320,7 +339,7 @@ impl Workspace {
             return;
         }
         conn.status = if conn.listen {Status::Listening} else {Status::Connecting};
-        conn.node = None;
+        // the settings the Node had are kept: if it announces other ones, the difference is logged
         conn.latency = None;
         conn.log.push("Reconnecting".into());
         let command = Command::Connect {

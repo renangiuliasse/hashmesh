@@ -73,6 +73,17 @@ pub fn copy(text: String, window: &mut Window, cx: &mut App) {
     window.push_notification(Notification::success("Copied to clipboard"), cx);
 }
 
+/// Shown wherever the user is about to open a connection.
+fn trust_notice() -> Div {
+    div()
+        .text_size(px(11.))
+        .text_color(theme::tertiary())
+        .child(
+            "Nodes can log and save connection details such as your IP address, ID and timing. \
+             Only connect to Nodes you know and trust.",
+        )
+}
+
 fn caption(text: impl Into<SharedString>) -> Div {
     div()
         .text_size(px(11.))
@@ -448,6 +459,11 @@ impl Workspace {
                 .separator()
                 .item(item("Close", !open, |ws, id, _, cx| ws.close(id, cx)))
                 .item(item("Remove", false, |ws, id, _, cx| ws.remove(id, cx)))
+                .separator()
+                .item(
+                    PopupMenuItem::element(|_, _| trust_notice().max_w(px(260.)).px_1())
+                        .disabled(true),
+                )
             })
     }
 
@@ -777,6 +793,7 @@ impl Workspace {
                             .on_click(cx.listener(|ws, _: &ClickEvent, _, cx| ws.submit_sheet(cx))),
                     ),
             )
+            .child(trust_notice())
             .with_animation(
                 "sheet-in",
                 Animation::new(SPRING).with_easing(spring),

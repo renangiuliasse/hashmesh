@@ -15,26 +15,34 @@ use std::{
         ErrorKind::{InvalidData, TimedOut},
     },
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use tokio::{
     net::{TcpListener, TcpStream},
+    sync::broadcast,
     time::timeout,
 };
 
 use crate::{
     Message, NodePossibleArchitecture,
     client::{ClientMessage, p2p::UserID},
-    node::{NodeAckResponse, NodeMessage, NodeSettings, RateLimiter, process_user_handshake},
+    node::{
+        DEFAULT_RELOAD_NOTICE, NodeAckResponse, NodeMessage, NodeSettings, RateLimiter,
+        log::{NodeLog, id_text, quoted},
+        process_user_handshake,
+    },
     payload::EncryptedPayload,
     session::{MAX_STRIKES, Outbox, encode, lock, recv_message, spawn_writer},
 };
 
 struct Inner {
-    settings: NodeSettings,
+    settings: Mutex<Arc<NodeSettings>>,
     users: Mutex<HashMap<UserID, Outbox>>,
     limiter: Mutex<RateLimiter>,
+    /// Reloads publish here the reason users are disconnected with.
+    notices: broadcast::Sender<Arc<str>>,
+    log: NodeLog,
 }
 
 /// A Node serving the Shout architecture. Cloning it gives another handle to the same Node.
@@ -52,15 +60,49 @@ impl ShoutNode {
         let limiter = Mutex::new(settings.rate_limiter());
         Ok(ShoutNode {
             inner: Arc::new(Inner {
-                settings,
+                settings: Mutex::new(Arc::new(settings)),
                 users: Mutex::new(HashMap::new()),
                 limiter,
+                notices: broadcast::channel(8).0,
+                log: NodeLog::default(),
             }),
         })
     }
 
-    pub fn settings(&self) -> &NodeSettings {
-        &self.inner.settings
+    /// The settings the Node enforces right now (a reload gives later calls other ones).
+    pub fn settings(&self) -> Arc<NodeSettings> {
+        lock(&self.inner.settings).clone()
+    }
+
+    /// The log of this Node, see [NodeLog].
+    pub fn log(&self) -> &NodeLog {
+        &self.inner.log
+    }
+
+    pub fn set_verbose(&self, on: bool) {
+        self.inner.log.set_verbose(on);
+    }
+
+    /// Changes the settings of the running Node. When they differ from the current ones, every connected user
+    /// is told `notice` and disconnected (users keep the settings they got in their handshake, so they must
+    /// join again to learn the new ones). Returns whether anything changed.
+    pub fn reload(&self, mut new: NodeSettings, notice: &str) -> Result<bool, Error> {
+        new.architecture = NodePossibleArchitecture::Shout;
+        new.validate()?;
+        {
+            let mut current = lock(&self.inner.settings);
+            if **current == new {
+                return Ok(false);
+            }
+            lock(&self.inner.limiter).set_interval(new.rate_interval());
+            *current = Arc::new(new);
+        }
+        self.inner.log.info(format_args!(
+            "settings reloaded, disconnecting {} user(s)",
+            self.user_count()
+        ));
+        let _ = self.inner.notices.send(Arc::from(notice));
+        Ok(true)
     }
 
     /// Amount of users connected right now.
@@ -81,27 +123,82 @@ impl ShoutNode {
 
     /// Does the handshake with a connecting user and, if accepted, serves it until it disconnects.
     pub async fn handle_connection(&self, mut stream: TcpStream) -> Result<(), Error> {
-        let settings = &self.inner.settings;
+        // subscribed before the settings are read, so a reload can't slip in between the two
+        let mut notices = self.inner.notices.subscribe();
+        let settings = self.settings();
+        let log = &self.inner.log;
+        let addr = stream
+            .peer_addr()
+            .map_or_else(|_| "unknown".to_string(), |a| a.to_string());
+        log.info(format_args!("{addr} connected"));
+
         let first = timeout(settings.handshake_timeout(), recv_message(&mut stream))
             .await
-            .map_err(|_| Error::new(TimedOut, "Peer took too long to send its handshake"))??;
-        let Message::ClientMessage(ClientMessage::ClientDefaultHandshake(handshake)) = first else {
-            return Err(Error::new(InvalidData, "Expected a default handshake"));
+            .map_err(|_| Error::new(TimedOut, "Peer took too long to send its handshake"))
+            .and_then(|read| read);
+        let handshake = match first {
+            Ok(Message::ClientMessage(ClientMessage::ClientDefaultHandshake(handshake))) => {
+                handshake
+            }
+            other => {
+                let why = match &other {
+                    Err(e) => quoted(&e.to_string()),
+                    _ => "it was not a handshake".to_string(),
+                };
+                log.info(format_args!("{addr} dropped before its handshake: {why}"));
+                return Err(Error::new(InvalidData, "Expected a default handshake"));
+            }
         };
         let mut user_id = handshake.get_own_id();
+        log.info(format_args!(
+            "{addr} handshake: version {:?}, wants {:?}, id {}",
+            handshake.get_version(),
+            handshake.get_target_type(),
+            id_text(&user_id)
+        ));
 
-        let ack = NodeAckResponse::new(settings.clone());
-        process_user_handshake(&mut stream, handshake, ack, |_| self.admit(&user_id)).await?;
+        let ack = NodeAckResponse::new(NodeSettings::clone(&settings));
+        if let Err(e) =
+            process_user_handshake(&mut stream, handshake, ack, |_| self.admit(&user_id)).await
+        {
+            log.info(format_args!(
+                "{addr} handshake not accepted: {}",
+                quoted(&e.to_string())
+            ));
+            return Err(e);
+        }
 
         let (mut reader, writer) = stream.into_split();
         let (outbox, _writer_task) = spawn_writer(writer);
         if !self.register(user_id, outbox.clone()) {
             // somebody got in with the same ID while the handshake was being answered
+            log.info(format_args!(
+                "{addr} lost the race for id {}",
+                id_text(&user_id)
+            ));
             return Ok(());
         }
+        log.info(format_args!(
+            "{addr} joined as {} ({} user(s) now)",
+            id_text(&user_id),
+            self.user_count()
+        ));
 
+        let started = Instant::now();
         let mut strikes = 0;
-        while let Ok(message) = recv_message(&mut reader).await {
+        let cause = loop {
+            let message = tokio::select! {
+                read = recv_message(&mut reader) => match read {
+                    Ok(message) => message,
+                    Err(_) => break "the peer closed the connection",
+                },
+                notice = notices.recv() => {
+                    let reason = notice.map_or_else(|_| DEFAULT_RELOAD_NOTICE.into(), |n| n.to_string());
+                    let _ = outbox.try_send(encode(&NodeMessage::disconnect(reason))?);
+                    break "the settings of the Node changed";
+                }
+            };
+
             let denied = match message {
                 Message::ClientMessage(ClientMessage::ClientShout(payload)) => {
                     match self.check(&user_id, &payload) {
@@ -113,7 +210,17 @@ impl ShoutNode {
                     }
                 }
                 Message::ClientMessage(ClientMessage::ClientSetId(new_id)) => {
-                    match self.rename(&user_id, new_id, &outbox) {
+                    let outcome = self.rename(&user_id, new_id, &outbox);
+                    log.info(format_args!(
+                        "{addr} asked to change its id {} -> {}: {}",
+                        id_text(&user_id),
+                        id_text(&new_id),
+                        match &outcome {
+                            Ok(()) => "accepted".to_string(),
+                            Err(reason) => format!("denied, {reason}"),
+                        }
+                    ));
+                    match outcome {
                         Ok(()) => {
                             user_id = new_id;
                             let ok = Message::NodeMessage(NodeMessage::IdChanged(new_id));
@@ -129,13 +236,21 @@ impl ShoutNode {
                 let _ = outbox.try_send(encode(&NodeMessage::denial(reason))?);
                 strikes += 1;
                 if strikes >= MAX_STRIKES {
-                    break;
+                    let _ = outbox.try_send(encode(&NodeMessage::disconnect(
+                        "Too many invalid messages",
+                    ))?);
+                    break "too many invalid messages";
                 }
             }
-        }
+        };
 
         lock(&self.inner.users).remove(&user_id);
         lock(&self.inner.limiter).forget(&user_id);
+        log.info(format_args!(
+            "{addr} ({}) left after {}s: {cause}",
+            id_text(&user_id),
+            Duration::from_secs(started.elapsed().as_secs()).as_secs()
+        ));
         Ok(())
     }
 
@@ -144,7 +259,7 @@ impl ShoutNode {
         if users.contains_key(id) {
             return Err("A user with this ID is already connected".to_string());
         }
-        match self.inner.settings.user_count {
+        match self.settings().user_count {
             Some(max) if users.len() >= max as usize => Err("This Node is full".to_string()),
             _ => Ok(()),
         }
@@ -152,7 +267,7 @@ impl ShoutNode {
 
     /// Gives the user `old` the ID `new`, if the Node accepts it and nobody else has it.
     fn rename(&self, old: &UserID, new: UserID, outbox: &Outbox) -> Result<(), &'static str> {
-        self.inner.settings.check_user_id(&new)?;
+        self.settings().check_user_id(&new)?;
         let mut users = lock(&self.inner.users);
         if new == *old {
             return Ok(());
@@ -182,7 +297,7 @@ impl ShoutNode {
         if len == 0 {
             return Err("Empty message");
         }
-        if len > self.inner.settings.max_message_length as usize {
+        if len > self.settings().max_message_length as usize {
             return Err("Message is longer than this Node's max_message_length");
         }
         if !lock(&self.inner.limiter).check(*sender, Instant::now()) {
