@@ -62,7 +62,9 @@ pub fn path() -> Option<PathBuf> {
 
 /// Saved connections, nothing if the file doesn't exist or can't be read.
 pub fn load() -> Vec<Saved> {
-    let Some(path) = path() else { return Vec::new() };
+    let Some(path) = path() else {
+        return Vec::new();
+    };
     match fs::read_to_string(&path) {
         Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
             eprintln!("ignoring {}: {e}", path.display());

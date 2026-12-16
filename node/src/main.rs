@@ -7,11 +7,8 @@ use tokio::net::{TcpListener, UdpSocket};
 use lib::{
     NodePossibleArchitecture,
     node::{
-        DEFAULT_RELOAD_NOTICE, NodeSettings,
-        log::NodeLog,
-        neighbour::NeighbourNode,
-        serve_ping_logged,
-        shout::ShoutNode,
+        DEFAULT_RELOAD_NOTICE, NodeSettings, log::NodeLog, neighbour::NeighbourNode,
+        serve_ping_logged, shout::ShoutNode,
     },
 };
 
@@ -233,10 +230,16 @@ fn reload_on_sighup(args: Arc<Args>, running: Running, started: Resolved) {
             };
 
             if new.bind != started.bind {
-                eprintln!("reload: changing bind needs a restart, still on {}", started.bind);
+                eprintln!(
+                    "reload: changing bind needs a restart, still on {}",
+                    started.bind
+                );
             }
             if new.target_type != started.target_type {
-                eprintln!("reload: changing target_type needs a restart, still {}", started.target_type);
+                eprintln!(
+                    "reload: changing target_type needs a restart, still {}",
+                    started.target_type
+                );
             }
             if new.pair != started.pair {
                 eprintln!("reload: pair is only read at start");

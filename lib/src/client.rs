@@ -63,6 +63,7 @@ use crate::{
     session::{recv_message, send_message},
 };
 
+pub mod gpg;
 pub mod p2p;
 pub mod worst_flood;
 

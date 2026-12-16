@@ -27,7 +27,8 @@ fn settings() -> NodeSettings {
 async fn shout_reaches_every_other_user() {
     let (node, addr) = start(settings()).await;
 
-    let mut sender = join(&addr, &User::new(), Arch::Shout).await;
+    let sender_user = User::new();
+    let mut sender = join(&addr, &sender_user, Arch::Shout).await;
     let mut a = join(&addr, &User::new(), Arch::Shout).await;
     let mut b = join(&addr, &User::new(), Arch::Shout).await;
     let mut c = join(&addr, &User::new(), Arch::Shout).await;
@@ -39,6 +40,8 @@ async fn shout_reaches_every_other_user() {
         let delivery = recv_delivery(receiver).await;
         assert_eq!(text_of(&delivery.encrypted_message), "hello everybody");
         assert_eq!(delivery.mac, mac_of(1));
+        // every receiver is told who sent it
+        assert_eq!(delivery.sender_id, sender_user.id());
     }
     // no echo
     assert_silent(&mut sender).await;
@@ -230,9 +233,12 @@ mod set_id {
     }
 
     async fn set_id(stream: &mut tokio::net::TcpStream, id: [u8; lib::USER_ID_SIZE]) -> Message {
-        send_message(stream, &Message::ClientMessage(ClientMessage::ClientSetId(id)))
-            .await
-            .unwrap();
+        send_message(
+            stream,
+            &Message::ClientMessage(ClientMessage::ClientSetId(id)),
+        )
+        .await
+        .unwrap();
         recv(stream).await
     }
 
@@ -269,8 +275,7 @@ mod set_id {
         ] {
             // every denial is a strike, so each ID gets its own user
             let mut alice = join(&addr, &User::new().change_id("alice".into()), Arch::Shout).await;
-            let Message::NodeMessage(NodeMessage::Denial(_)) = set_id(&mut alice, bad).await
-            else {
+            let Message::NodeMessage(NodeMessage::Denial(_)) = set_id(&mut alice, bad).await else {
                 panic!("{bad:?} must be denied");
             };
             drop(alice);
@@ -309,7 +314,10 @@ mod reload {
         let mut a = join(&addr, &User::new(), Arch::Shout).await;
         let mut b = join(&addr, &User::new(), Arch::Shout).await;
 
-        assert!(node.reload(settings().with_rate_limit(5), DEFAULT_RELOAD_NOTICE).unwrap());
+        assert!(
+            node.reload(settings().with_rate_limit(5), DEFAULT_RELOAD_NOTICE)
+                .unwrap()
+        );
         assert_eq!(disconnect_reason(&mut a).await, DEFAULT_RELOAD_NOTICE);
         assert_eq!(disconnect_reason(&mut b).await, DEFAULT_RELOAD_NOTICE);
         eventually("everybody to be gone", || node.user_count() == 0).await;
@@ -327,7 +335,8 @@ mod reload {
     async fn the_notice_is_the_one_given() {
         let (node, addr) = start(settings()).await;
         let mut user = join(&addr, &User::new(), Arch::Shout).await;
-        node.reload(settings().with_timeout(9), "maintenance, back soon").unwrap();
+        node.reload(settings().with_timeout(9), "maintenance, back soon")
+            .unwrap();
         assert_eq!(disconnect_reason(&mut user).await, "maintenance, back soon");
     }
 
@@ -340,7 +349,10 @@ mod reload {
         assert!(!node.reload(settings(), DEFAULT_RELOAD_NOTICE).unwrap());
         assert_eq!(node.user_count(), 2);
         shout(&mut a, "still here", 1).await;
-        assert_eq!(text_of(&recv_delivery(&mut b).await.encrypted_message), "still here");
+        assert_eq!(
+            text_of(&recv_delivery(&mut b).await.encrypted_message),
+            "still here"
+        );
     }
 
     #[tokio::test]
@@ -349,11 +361,17 @@ mod reload {
         let mut a = join(&addr, &User::new(), Arch::Shout).await;
         let mut b = join(&addr, &User::new(), Arch::Shout).await;
 
-        assert!(node.reload(settings().with_userid_format_rule("("), "x").is_err());
+        assert!(
+            node.reload(settings().with_userid_format_rule("("), "x")
+                .is_err()
+        );
         assert!(node.reload(settings().with_timeout(0), "x").is_err());
         assert_eq!(node.user_count(), 2);
         shout(&mut a, "unaffected", 1).await;
-        assert_eq!(text_of(&recv_delivery(&mut b).await.encrypted_message), "unaffected");
+        assert_eq!(
+            text_of(&recv_delivery(&mut b).await.encrypted_message),
+            "unaffected"
+        );
     }
 
     #[tokio::test]
@@ -363,7 +381,9 @@ mod reload {
         let _joined = join(&addr, &old, Arch::Shout).await;
 
         node.reload(
-            settings().with_userid_format_rule("^[a-z]{3}$").with_max_message_length(4),
+            settings()
+                .with_userid_format_rule("^[a-z]{3}$")
+                .with_max_message_length(4),
             DEFAULT_RELOAD_NOTICE,
         )
         .unwrap();
@@ -371,21 +391,28 @@ mod reload {
 
         // a UUID doesn't follow the new rule anymore
         let (_stream, answer) = handshake(&addr, &old, Arch::Shout).await;
-        assert!(matches!(answer, Message::NodeMessage(NodeMessage::Denial(_))));
+        assert!(matches!(
+            answer,
+            Message::NodeMessage(NodeMessage::Denial(_))
+        ));
 
         let mut a = join(&addr, &User::new().change_id("abc".into()), Arch::Shout).await;
         let mut b = join(&addr, &User::new().change_id("def".into()), Arch::Shout).await;
         shout(&mut a, "too long now", 1).await;
         assert!(recv_denial(&mut a).await.contains("max_message_length"));
         shout(&mut a, "ok", 2).await;
-        assert_eq!(text_of(&recv_delivery(&mut b).await.encrypted_message), "ok");
+        assert_eq!(
+            text_of(&recv_delivery(&mut b).await.encrypted_message),
+            "ok"
+        );
     }
 
     #[tokio::test]
     async fn the_rate_limit_changes_without_forgetting_nobody() {
         let (node, addr) = start(settings()).await;
         let mut a = join(&addr, &User::new(), Arch::Shout).await;
-        node.reload(settings().with_rate_limit(60), DEFAULT_RELOAD_NOTICE).unwrap();
+        node.reload(settings().with_rate_limit(60), DEFAULT_RELOAD_NOTICE)
+            .unwrap();
         let _ = disconnect_reason(&mut a).await;
         eventually("a to be gone", || node.user_count() == 0).await;
 

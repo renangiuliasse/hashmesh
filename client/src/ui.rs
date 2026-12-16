@@ -1,8 +1,8 @@
 use gpui_kit::{
-    Animation, AnimationExt, AnyElement, App, ClickEvent, Context, Div, ElementId, FontWeight,
-    Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, Window,
-    ClipboardItem,
+    Animation, AnimationExt, AnyElement, App, ClickEvent, ClipboardItem, Context, Div, ElementId,
+    FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Render, SharedString, Stateful, StatefulInteractiveElement,
+    Styled, Window,
     component::{
         Icon, IconName, Sizable, TitleBar, WindowExt,
         input::Input,
@@ -16,7 +16,7 @@ use gpui_kit::{
 
 use crate::{
     app::{Tab, Workspace},
-    model::{Arch, Bubble, ConnId, Connection, Filter, Status, count},
+    model::{Arch, Bubble, ConnId, Connection, Filter, Secure, Status, count},
     theme::{self, SPRING, spring, tint},
 };
 
@@ -24,7 +24,7 @@ const TOOLBAR_H: f32 = 52.;
 const ROW_H: f32 = 32.;
 
 impl Render for Workspace {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
             .relative()
@@ -43,12 +43,15 @@ impl Render for Workspace {
                     cx.notify();
                 }
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|ws, _: &MouseUpEvent, _, cx| {
-                if ws.resizing {
-                    ws.resizing = false;
-                    cx.notify();
-                }
-            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|ws, _: &MouseUpEvent, _, cx| {
+                    if ws.resizing {
+                        ws.resizing = false;
+                        cx.notify();
+                    }
+                }),
+            )
             .child(self.toolbar(cx))
             .child(
                 div()
@@ -69,7 +72,12 @@ impl Render for Workspace {
             )
             .child(self.status_bar())
             .when(self.sheet.is_some(), |el| el.child(self.sheet_view(cx)))
-            .when(self.id_sheet.is_some(), |el| el.child(self.id_sheet_view(cx)))
+            .when(self.id_sheet.is_some(), |el| {
+                el.child(self.id_sheet_view(cx))
+            })
+            .when(self.gpg_sheet.is_some(), |el| {
+                el.child(self.gpg_sheet_view(cx))
+            })
     }
 }
 
@@ -214,7 +222,11 @@ impl Workspace {
                             )
                             .child(icon(IconName::Copy, theme::tertiary()))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(|ws, _: &ClickEvent, window, cx| ws.copy_id(window, cx))),
+                            .on_click(
+                                cx.listener(|ws, _: &ClickEvent, window, cx| {
+                                    ws.copy_id(window, cx)
+                                }),
+                            ),
                     ),
             )
     }
@@ -444,16 +456,21 @@ impl Workspace {
                 type Action = fn(&mut Workspace, ConnId, &mut Window, &mut Context<Workspace>);
                 let item = |label: &'static str, disabled: bool, action: Action| {
                     let ws = ws.clone();
-                    PopupMenuItem::new(label)
-                        .disabled(disabled)
-                        .on_click(move |_, window, cx: &mut App| {
+                    PopupMenuItem::new(label).disabled(disabled).on_click(
+                        move |_, window, cx: &mut App| {
                             ws.update(cx, |ws, cx| action(ws, id, window, cx));
-                        })
+                        },
+                    )
                 };
-                let open = matches!(status, Status::Connecting | Status::Online | Status::Listening);
-                menu.item(item("Reconnect", status == Status::Connecting || status == Status::Listening, |ws, id, _, cx| {
-                    ws.reconnect(id, cx)
-                }))
+                let open = matches!(
+                    status,
+                    Status::Connecting | Status::Online | Status::Listening
+                );
+                menu.item(item(
+                    "Reconnect",
+                    status == Status::Connecting || status == Status::Listening,
+                    |ws, id, _, cx| ws.reconnect(id, cx),
+                ))
                 .item(item("Edit settings…", false, |ws, id, window, cx| {
                     ws.edit_sheet(id, window, cx)
                 }))
@@ -491,7 +508,11 @@ impl Workspace {
             .h(px(6.))
             .flex_shrink_0()
             .cursor_row_resize()
-            .bg(if self.resizing { theme::blue() } else { theme::separator() })
+            .bg(if self.resizing {
+                theme::blue()
+            } else {
+                theme::separator()
+            })
             .hover(|s| s.bg(theme::blue()))
             .on_mouse_down(
                 MouseButton::Left,
@@ -573,7 +594,12 @@ impl Workspace {
     }
 
     fn messages(&self, conn: &Connection, cx: &mut Context<Self>) -> impl IntoElement {
-        let bubbles: Vec<_> = conn.chat.iter().enumerate().map(|(i, b)| bubble(i, b)).collect();
+        let bubbles: Vec<_> = conn
+            .chat
+            .iter()
+            .enumerate()
+            .map(|(i, b)| bubble(i, b))
+            .collect();
         if self.auto_scroll {
             self.chat_scroll.scroll_to_bottom();
         }
@@ -618,14 +644,39 @@ impl Workspace {
             .py(px(4.))
             .rounded_full()
             .text_size(px(11.))
-            .when(on, |el| el.bg(theme::tint(theme::blue(), 0.18)).text_color(theme::blue()))
+            .when(on, |el| {
+                el.bg(theme::tint(theme::blue(), 0.18))
+                    .text_color(theme::blue())
+            })
             .when(!on, |el| el.text_color(theme::secondary()))
-            .child(icon(IconName::ArrowDown, if on { theme::blue() } else { theme::tertiary() }))
+            .child(icon(
+                IconName::ArrowDown,
+                if on { theme::blue() } else { theme::tertiary() },
+            ))
             .child("Auto-scroll")
             .on_click(cx.listener(|ws, _: &ClickEvent, _, cx| {
                 ws.auto_scroll = !ws.auto_scroll;
                 cx.notify();
             }));
+
+        let gpg_on = conn.gpg.is_some();
+        let conn_id = conn.id;
+        let gpg_pill = self.gpg_ready.then(|| {
+            pressable("gpg-pill")
+                .px_2()
+                .py(px(4.))
+                .rounded_full()
+                .text_size(px(11.))
+                .when(gpg_on, |el| {
+                    el.bg(theme::tint(theme::green(), 0.18))
+                        .text_color(theme::green())
+                })
+                .when(!gpg_on, |el| el.text_color(theme::secondary()))
+                .child(if gpg_on { "GPG on" } else { "GPG" })
+                .on_click(
+                    cx.listener(move |ws, _: &ClickEvent, _, cx| ws.open_gpg_sheet(conn_id, cx)),
+                )
+        });
 
         div()
             .flex_1()
@@ -655,6 +706,7 @@ impl Workspace {
                     })
                     .child(div().flex_1().child(Input::new(&self.composer)))
                     .child(auto)
+                    .children(gpg_pill)
                     .child(send),
             )
     }
@@ -899,7 +951,9 @@ impl Workspace {
                 div()
                     .text_size(px(12.))
                     .text_color(theme::secondary())
-                    .child("The node checks the ID against its rules and denies it if it is taken."),
+                    .child(
+                        "The node checks the ID against its rules and denies it if it is taken.",
+                    ),
             )
             .child(Input::new(&sheet.input))
             .when_some(sheet.error.clone(), |el, error| {
@@ -936,9 +990,9 @@ impl Workspace {
                             .text_color(gpui_kit::white())
                             .font_weight(FontWeight::MEDIUM)
                             .child("Ask the node")
-                            .on_click(cx.listener(|ws, _: &ClickEvent, _, cx| {
-                                ws.submit_id_sheet(cx)
-                            })),
+                            .on_click(
+                                cx.listener(|ws, _: &ClickEvent, _, cx| ws.submit_id_sheet(cx)),
+                            ),
                     ),
             );
 
@@ -952,6 +1006,160 @@ impl Workspace {
             .bg(tint(theme::c(0x000000), 0.45))
             .on_click(cx.listener(|ws, _: &ClickEvent, _, cx| {
                 ws.id_sheet = None;
+                cx.notify();
+            }))
+            .child(card)
+    }
+    fn gpg_sheet_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let sheet = self.gpg_sheet.as_ref().expect("gpg sheet is open");
+        let id = sheet.conn;
+        let enabled = self
+            .conns
+            .iter()
+            .find(|c| c.id == id)
+            .is_some_and(|c| c.gpg.is_some());
+
+        let list = |title: &'static str,
+                    prefix: &'static str,
+                    keys: &[lib::client::gpg::Key],
+                    chosen: Option<usize>,
+                    cx: &mut Context<Self>| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(caption(title).px_1())
+                .child(
+                    div()
+                        .id(prefix)
+                        .max_h(px(150.))
+                        .overflow_y_scroll()
+                        .rounded(px(10.))
+                        .bg(theme::raised())
+                        .children(keys.iter().enumerate().map(|(i, key)| {
+                            let on = chosen == Some(i);
+                            pressable(SharedString::from(format!("{prefix}-{i}")))
+                                .px_3()
+                                .py_1p5()
+                                .gap_2()
+                                .when(on, |el| el.bg(theme::blue()).text_color(gpui_kit::white()))
+                                .child(div().flex_1().min_w_0().truncate().child(key.uid.clone()))
+                                .child(div().text_size(px(10.)).opacity(0.7).child(key.short()))
+                                .on_click(cx.listener(move |ws, _: &ClickEvent, _, cx| {
+                                    if let Some(sheet) = &mut ws.gpg_sheet {
+                                        if prefix == "gpg-my" {
+                                            sheet.my = Some(i);
+                                        } else {
+                                            sheet.to = Some(i);
+                                        }
+                                        sheet.error = None;
+                                    }
+                                    cx.notify();
+                                }))
+                        }))
+                        .when(keys.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .px_3()
+                                    .py_2()
+                                    .text_color(theme::tertiary())
+                                    .child("No usable keys"),
+                            )
+                        }),
+                )
+        };
+
+        let card = div()
+            .id("gpg-sheet-card")
+            .w(px(480.))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_5()
+            .rounded(px(16.))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::hairline())
+            .shadow_2xl()
+            .on_click(|_, _, cx: &mut App| cx.stop_propagation())
+            .child(
+                div()
+                    .text_size(px(17.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("GPG encryption"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme::secondary())
+                    .child(
+                        "Messages are signed with your key and encrypted to the other key before they are sent. \
+                         Incoming GPG messages are decrypted with your key. Your keyring is only read, never changed, \
+                         and the choice is kept in memory only.",
+                    ),
+            )
+            .when(sheet.loading, |el| {
+                el.child(div().text_color(theme::tertiary()).child("Asking gpg for your keys…"))
+            })
+            .when(!sheet.loading, |el| {
+                el.child(list("YOUR KEY (SIGNS AND DECRYPTS)", "gpg-my", &sheet.secret, sheet.my, cx))
+                    .child(list("ENCRYPT TO", "gpg-to", &sheet.public, sheet.to, cx))
+            })
+            .when_some(sheet.error.clone(), |el, error| {
+                el.child(div().text_size(px(12.)).text_color(theme::red()).child(error))
+            })
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .when(enabled, |el| {
+                        el.child(
+                            pressable("gpg-off")
+                                .px_4()
+                                .py_1p5()
+                                .rounded_full()
+                                .bg(theme::raised())
+                                .text_color(theme::red())
+                                .child("Turn off")
+                                .on_click(cx.listener(move |ws, _: &ClickEvent, _, cx| ws.gpg_off(id, cx))),
+                        )
+                    })
+                    .child(
+                        pressable("gpg-cancel")
+                            .px_4()
+                            .py_1p5()
+                            .rounded_full()
+                            .bg(theme::raised())
+                            .child("Cancel")
+                            .on_click(cx.listener(|ws, _: &ClickEvent, _, cx| {
+                                ws.gpg_sheet = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        pressable("gpg-apply")
+                            .px_4()
+                            .py_1p5()
+                            .rounded_full()
+                            .bg(theme::blue())
+                            .text_color(gpui_kit::white())
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Use these keys")
+                            .on_click(cx.listener(|ws, _: &ClickEvent, _, cx| ws.submit_gpg_sheet(cx))),
+                    ),
+            );
+
+        div()
+            .id("gpg-scrim")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(tint(theme::c(0x000000), 0.45))
+            .on_click(cx.listener(|ws, _: &ClickEvent, _, cx| {
+                ws.gpg_sheet = None;
                 cx.notify();
             }))
             .child(card)
@@ -1000,6 +1208,19 @@ fn bubble(index: usize, b: &Bubble) -> impl IntoElement {
         (false, true) => Some(("MAC verified", theme::green())),
         (false, false) => Some(("MAC does not match", theme::orange())),
     };
+    let lock: Option<(String, Hsla)> = match &b.secure {
+        Secure::Plain => None,
+        Secure::Working => Some(("GPG…".into(), theme::secondary())),
+        Secure::Encrypted { signer } => Some((
+            match (b.mine, signer) {
+                (true, _) => "GPG encrypted".into(),
+                (false, Some(who)) => format!("GPG decrypted, signed by {who}"),
+                (false, None) => "GPG decrypted, not signed".into(),
+            },
+            theme::green(),
+        )),
+        Secure::Failed(why) => Some((format!("GPG: {why}"), theme::orange())),
+    };
 
     div()
         .flex()
@@ -1014,6 +1235,7 @@ fn bubble(index: usize, b: &Bubble) -> impl IntoElement {
         .child(
             div()
                 .max_w(relative(0.7))
+                .min_w_0()
                 .px_3()
                 .py_1p5()
                 .rounded(px(16.))
@@ -1025,7 +1247,9 @@ fn bubble(index: usize, b: &Bubble) -> impl IntoElement {
                 .when(b.mine, |el| el.text_color(gpui_kit::white()))
                 .child(
                     pressable(SharedString::from(format!("copy-msg-{index}")))
-                        .child(b.text.clone())
+                        .min_w_0()
+                        .items_start()
+                        .child(div().min_w_0().whitespace_normal().child(b.text.clone()))
                         .on_click({
                             let text = b.text.clone();
                             move |_, window, cx: &mut App| copy(text.clone(), window, cx)
@@ -1040,11 +1264,7 @@ fn bubble(index: usize, b: &Bubble) -> impl IntoElement {
                 .text_size(px(10.))
                 .text_color(theme::tertiary())
                 .when_some(b.to.clone(), |el, to| {
-                    let label = format!(
-                        "{} {}",
-                        if b.mine { "to" } else { "from" },
-                        short_id(&to)
-                    );
+                    let label = format!("{} {}", if b.mine { "to" } else { "from" }, short_id(&to));
                     el.child(
                         pressable(SharedString::from(format!("copy-to-{index}")))
                             .child(label)
@@ -1052,6 +1272,9 @@ fn bubble(index: usize, b: &Bubble) -> impl IntoElement {
                     )
                 })
                 .when_some(badge, |el, (text, color)| {
+                    el.child(div().text_color(color).child(text))
+                })
+                .when_some(lock, |el, (text, color)| {
                     el.child(div().text_color(color).child(text))
                 }),
         )
@@ -1080,9 +1303,7 @@ fn group(prefix: &'static str, rows: Vec<(&'static str, String)>) -> impl IntoEl
                         .gap_1p5()
                         .child(div().truncate().child(value.clone()))
                         .child(icon(IconName::Copy, theme::tertiary()))
-                        .on_click(move |_, window, cx: &mut App| {
-                            copy(value.clone(), window, cx)
-                        }),
+                        .on_click(move |_, window, cx: &mut App| copy(value.clone(), window, cx)),
                 )
         }))
 }
@@ -1112,23 +1333,26 @@ fn general(conn: &Connection, me: &str) -> impl IntoElement {
     }
 
     let node = conn.node.as_ref().map(|n| {
-        group("node", vec![
-            (
-                "Rate limit",
-                if n.rate_limit == 0 {
-                    "Off".into()
-                } else {
-                    format!("1 message every {}s", n.rate_limit)
-                },
-            ),
-            (
-                "User cap",
-                n.user_count.map_or("Unlimited".into(), |c| c.to_string()),
-            ),
-            ("Handshake timeout", format!("{}s", n.timeout)),
-            ("Max length", format!("{} bytes", n.max_message_length)),
-            ("ID rule", n.userid_format_rule.clone()),
-        ])
+        group(
+            "node",
+            vec![
+                (
+                    "Rate limit",
+                    if n.rate_limit == 0 {
+                        "Off".into()
+                    } else {
+                        format!("1 message every {}s", n.rate_limit)
+                    },
+                ),
+                (
+                    "User cap",
+                    n.user_count.map_or("Unlimited".into(), |c| c.to_string()),
+                ),
+                ("Handshake timeout", format!("{}s", n.timeout)),
+                ("Max length", format!("{} bytes", n.max_message_length)),
+                ("ID rule", n.userid_format_rule.clone()),
+            ],
+        )
     });
 
     let column = |title: &'static str, body: AnyElement| {
@@ -1150,7 +1374,10 @@ fn general(conn: &Connection, me: &str) -> impl IntoElement {
         .pb_3()
         .flex()
         .gap_4()
-        .child(column("CONNECTION", group("conn", connection).into_any_element()))
+        .child(column(
+            "CONNECTION",
+            group("conn", connection).into_any_element(),
+        ))
         .when_some(node, |el, node| {
             el.child(column("NODE SETTINGS", node.into_any_element()))
         })

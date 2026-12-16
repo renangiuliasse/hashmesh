@@ -1,9 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod store;
 mod app;
 mod model;
 mod net;
+mod store;
 mod theme;
 mod ui;
 

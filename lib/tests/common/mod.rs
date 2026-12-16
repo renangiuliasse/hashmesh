@@ -12,7 +12,7 @@ use lib::{
     },
     fix_byte_buffer,
     node::NodeMessage,
-    payload::{EncryptedPayload, message_len},
+    payload::{DeliveredPayload, message_len},
     session::{recv_message, send_message},
 };
 use tokio::{
@@ -71,7 +71,7 @@ pub async fn recv(stream: &mut TcpStream) -> Message {
         .expect("could not receive a message")
 }
 
-pub async fn recv_delivery(stream: &mut TcpStream) -> EncryptedPayload {
+pub async fn recv_delivery(stream: &mut TcpStream) -> DeliveredPayload {
     match recv(stream).await {
         Message::NodeMessage(NodeMessage::Delivery(payload)) => *payload,
         other => panic!("expected a delivery, got {other:?}"),

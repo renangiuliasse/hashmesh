@@ -71,7 +71,7 @@ impl Status {
             Status::Online => "Online",
             Status::Failed(_) => "Error",
             Status::Closed => "Closed",
-            Status::Listening => "Listening"
+            Status::Listening => "Listening",
         }
     }
 }
@@ -81,7 +81,18 @@ pub struct Bubble {
     pub text: String,
     pub mine: bool,
     pub verified: bool,
+    /// who sent it (for incoming messages) or who it was sent to
     pub to: Option<String>,
+    pub secure: Secure,
+}
+
+/// what GPG did to a message
+#[derive(Debug, Clone, PartialEq)]
+pub enum Secure {
+    Plain,
+    Working,
+    Encrypted { signer: Option<String> },
+    Failed(String),
 }
 
 #[derive(Debug, Clone)]
@@ -98,16 +109,17 @@ pub struct Connection {
     pub latency: Option<Duration>,
     pub sent: usize,
     pub received: usize,
-    /// Shared key, kept so the connection can be reopened.
+    /// Shared key, kept so the connection can be reopened
     pub key: String,
-    /// P2P only: wait for the peer instead of dialing it.
+    /// P2P only: wait for the peer instead of dialing it
     pub listen: bool,
-    /// Temporary connections live in memory only and are never written to disk.
     pub temporary: bool,
-    /// The ID this connection is currently using (empty until it connects).
+    /// The ID this connection is currently using (empty until it connects)
     pub me: String,
-    /// The ID asked for by the user, used in every handshake of this connection. `None` is the default ID.
+    /// The ID asked for by the user, used in every handshake of this connection
     pub my_id: Option<String>,
+    /// GPG keys in use
+    pub gpg: Option<lib::client::gpg::Choice>,
 }
 
 impl Connection {
@@ -130,6 +142,7 @@ impl Connection {
             temporary: true,
             me: String::new(),
             my_id: None,
+            gpg: None,
         }
     }
 
@@ -140,14 +153,15 @@ impl Connection {
     }
 }
 
-/// The settings of a Node, one line each, as the Node announced them.
+/// the settings of a Node, one line each, as the Node announced them
 pub fn describe(node: &NodeSettings) -> Vec<String> {
     vec![
         format!("architecture: {}", node.architecture),
         format!("rate_limit: {}", node.rate_limit),
         format!(
             "user_count: {}",
-            node.user_count.map_or("unlimited".into(), |n| n.to_string())
+            node.user_count
+                .map_or("unlimited".into(), |n| n.to_string())
         ),
         format!("timeout: {}", node.timeout),
         format!("userid_format_rule: {}", node.userid_format_rule),
@@ -155,7 +169,7 @@ pub fn describe(node: &NodeSettings) -> Vec<String> {
     ]
 }
 
-/// What a Node enforces now that it didn't before, one line per setting that differs.
+/// what a Node enforces now that it didn't before, one line per setting that differs
 pub fn differences(old: &NodeSettings, new: &NodeSettings) -> Vec<String> {
     describe(old)
         .into_iter()
@@ -215,7 +229,8 @@ pub fn check_outgoing(conn: &Connection, text: &str, dest: &str) -> Result<(), S
         return Err("Type a message".into());
     }
     let limit = conn.max_message_len();
-    if text.len() > limit {
+    // with GPG the size that matters is the encrypted one, checked once it exists
+    if conn.gpg.is_none() && text.len() > limit {
         return Err(format!(
             "The message is {} bytes, the limit is {limit}",
             text.len()

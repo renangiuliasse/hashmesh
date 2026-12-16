@@ -5,6 +5,7 @@
  * the "length" of a message is therefore the position of its last non-null byte.
  */
 
+use crate::USER_ID_SIZE;
 use std::{
     collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
@@ -96,6 +97,25 @@ impl EncryptedPayload {
     }
 }
 
+/// `{ encrypted_msg, MAC, sender }` — what a Node delivers to a user (Shout and Neighbour).
+/// The sender is the ID the Node saw on the connection that sent the message.
+#[derive(Archive, Serialize, Deserialize, Debug, PartialEq, Clone)]
+#[rkyv(compare(PartialEq), derive(Debug))]
+pub struct DeliveredPayload {
+    pub encrypted_message: EncryptedMessage,
+    pub mac: MAC,
+    pub sender_id: UserID,
+}
+impl DeliveredPayload {
+    pub fn new(encrypted_message: EncryptedMessage, mac: MAC, sender_id: UserID) -> Self {
+        DeliveredPayload {
+            encrypted_message,
+            mac,
+            sender_id,
+        }
+    }
+}
+
 /// `{ encrypted_msg, MAC, dest }` — what a user sends to a Neighbour Node, and what Nodes forward
 /// to each other.
 #[derive(Archive, Serialize, Deserialize, Debug, PartialEq, Clone)]
@@ -104,6 +124,8 @@ pub struct RoutedPayload {
     pub encrypted_message: EncryptedMessage,
     pub mac: MAC,
     pub dest_id: UserID,
+    /// Who sent it. Whatever a user puts here is replaced by the Node with the ID of the connection.
+    pub sender_id: UserID,
 }
 impl RoutedPayload {
     pub fn new(encrypted_message: EncryptedMessage, mac: MAC, dest_id: UserID) -> Self {
@@ -111,7 +133,14 @@ impl RoutedPayload {
             encrypted_message,
             mac,
             dest_id,
+            sender_id: [0; USER_ID_SIZE],
         }
+    }
+
+    /// The same payload, marked as sent by `sender_id`.
+    pub fn from_sender(mut self, sender_id: UserID) -> Self {
+        self.sender_id = sender_id;
+        self
     }
 
     pub fn message_len(&self) -> usize {
@@ -123,8 +152,8 @@ impl RoutedPayload {
     }
 
     /// Drops the destination, which is what the destination itself receives.
-    pub fn into_encrypted(self) -> EncryptedPayload {
-        EncryptedPayload::new(self.encrypted_message, self.mac)
+    pub fn into_delivery(self) -> DeliveredPayload {
+        DeliveredPayload::new(self.encrypted_message, self.mac, self.sender_id)
     }
 }
 

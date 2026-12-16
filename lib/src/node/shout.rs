@@ -32,7 +32,7 @@ use crate::{
         log::{NodeLog, id_text, quoted},
         process_user_handshake,
     },
-    payload::EncryptedPayload,
+    payload::{DeliveredPayload, EncryptedPayload},
     session::{MAX_STRIKES, Outbox, encode, lock, recv_message, spawn_writer},
 };
 
@@ -309,7 +309,7 @@ impl ShoutNode {
     /// Hands the message to every connected user but `sender`.
     fn broadcast(&self, sender: &UserID, payload: EncryptedPayload) {
         let Ok(frame) = encode(&Message::NodeMessage(NodeMessage::Delivery(Box::new(
-            payload,
+            DeliveredPayload::new(payload.encrypted_message, payload.mac, *sender),
         )))) else {
             return;
         };

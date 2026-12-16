@@ -1,13 +1,13 @@
 use gpui_kit::{
-    App, AppContext, Context, Entity, Subscription, Task, Window,
+    AppContext, Context, Entity, Subscription, Task, Window,
     base::input::{InputEvent, InputState},
     component::{WindowExt, notification::Notification},
 };
-use lib::client::User;
+use lib::client::{User, gpg};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::{
-    model::{self, Arch, Bubble, ConnId, Connection, Filter, Status},
+    model::{self, Arch, Bubble, ConnId, Connection, Filter, Secure, Status},
     net::{self, Command, Event},
     store::{self, Saved},
 };
@@ -40,6 +40,18 @@ pub struct IdSheet {
     pub error: Option<String>,
 }
 
+/// Picks the GPG keys of a connection.
+pub struct GpgSheet {
+    pub conn: ConnId,
+    /// Still asking gpg for the keys.
+    pub loading: bool,
+    pub secret: Vec<gpg::Key>,
+    pub public: Vec<gpg::Key>,
+    pub my: Option<usize>,
+    pub to: Option<usize>,
+    pub error: Option<String>,
+}
+
 pub struct Sheet {
     /// The connection being edited, `None` when creating a new one.
     pub editing: Option<ConnId>,
@@ -60,6 +72,9 @@ pub struct Workspace {
     pub tab: Tab,
     pub sheet: Option<Sheet>,
     pub id_sheet: Option<IdSheet>,
+    pub gpg_sheet: Option<GpgSheet>,
+    /// `gpg` was found on this machine.
+    pub gpg_ready: bool,
     pub composer_error: Option<String>,
     /// Keeps the chat pinned to the newest message.
     pub auto_scroll: bool,
@@ -120,6 +135,8 @@ impl Workspace {
             tab: Tab::Messages,
             sheet: None,
             id_sheet: None,
+            gpg_sheet: None,
+            gpg_ready: false,
             composer_error: None,
             auto_scroll: true,
             chat_scroll: gpui_kit::ScrollHandle::new(),
@@ -135,7 +152,104 @@ impl Workspace {
         };
         ws.load_saved();
         ws.connect_from_args();
+        ws.probe_gpg(cx);
         ws
+    }
+
+    // checks if gpg can be actually used
+    fn probe_gpg(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let ready = cx
+                .background_executor()
+                .spawn(async { gpg::available() })
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.gpg_ready = ready;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_gpg_sheet(&mut self, id: ConnId, cx: &mut Context<Self>) {
+        let current = self
+            .conns
+            .iter()
+            .find(|c| c.id == id)
+            .and_then(|c| c.gpg.clone());
+        self.gpg_sheet = Some(GpgSheet {
+            conn: id,
+            loading: true,
+            secret: Vec::new(),
+            public: Vec::new(),
+            my: None,
+            to: None,
+            error: None,
+        });
+        self.selected = Some(id);
+        cx.spawn(async move |this, cx| {
+            let keys = cx
+                .background_executor()
+                .spawn(async { (gpg::secret_keys(), gpg::public_keys()) })
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                if let Some(sheet) = &mut ws.gpg_sheet
+                    && sheet.conn == id
+                {
+                    sheet.loading = false;
+                    match keys {
+                        (Ok(secret), Ok(public)) => {
+                            sheet.my = current
+                                .as_ref()
+                                .and_then(|c| secret.iter().position(|k| *k == c.my));
+                            sheet.to = current
+                                .as_ref()
+                                .and_then(|c| public.iter().position(|k| *k == c.to));
+                            sheet.secret = secret;
+                            sheet.public = public;
+                        }
+                        (Err(e), _) | (_, Err(e)) => sheet.error = Some(e),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn submit_gpg_sheet(&mut self, cx: &mut Context<Self>) {
+        let Some(sheet) = &mut self.gpg_sheet else {
+            return;
+        };
+        let (Some(my), Some(to)) = (sheet.my, sheet.to) else {
+            sheet.error = Some("Pick your key and the key to encrypt to".into());
+            cx.notify();
+            return;
+        };
+        let choice = gpg::Choice {
+            my: sheet.secret[my].clone(),
+            to: sheet.public[to].clone(),
+        };
+        let id = sheet.conn;
+        self.gpg_sheet = None;
+        if let Some(conn) = self.conn_mut(id) {
+            conn.log.push(format!(
+                "GPG on: signing as {}, encrypting to {}",
+                choice.my.uid, choice.to.uid
+            ));
+            conn.gpg = Some(choice);
+        }
+        cx.notify();
+    }
+
+    pub fn gpg_off(&mut self, id: ConnId, cx: &mut Context<Self>) {
+        self.gpg_sheet = None;
+        if let Some(conn) = self.conn_mut(id) {
+            conn.gpg = None;
+            conn.log.push("GPG off".into());
+        }
+        cx.notify();
     }
 
     /// `hashmesh shout@127.0.0.1:7777 neighbour@host:7777 --key secret`
@@ -215,7 +329,7 @@ impl Workspace {
         model::visible(&self.conns, self.filter, &query)
     }
 
-    fn apply(&mut self, event: Event, window: &mut Window, cx: &mut App) {
+    fn apply(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             Event::Status(id, status) => {
                 if let Some(conn) = self.conn_mut(id) {
@@ -254,11 +368,42 @@ impl Workspace {
             Event::Incoming(id, bubble) => {
                 if let Some(conn) = self.conn_mut(id) {
                     conn.received += 1;
+                    let armored = bubble.text.starts_with(gpg::ARMOR_START);
                     let mut bubble = bubble;
-                    if bubble.to.is_none() {
-                        bubble.to = Some(conn.me.clone());
+                    if armored {
+                        bubble.secure = if conn.gpg.is_some() {
+                            Secure::Working
+                        } else {
+                            Secure::Failed("GPG is off for this connection".into())
+                        };
                     }
+                    let working = armored && conn.gpg.is_some();
+                    let text = bubble.text.clone();
                     conn.chat.push(bubble);
+                    if working {
+                        let index = conn.chat.len() - 1;
+                        cx.spawn(async move |this, cx| {
+                            let result = cx
+                                .background_executor()
+                                .spawn(async move { gpg::decrypt(&text) })
+                                .await;
+                            let _ = this.update(cx, |ws, cx| {
+                                if let Some(bubble) =
+                                    ws.conn_mut(id).and_then(|c| c.chat.get_mut(index))
+                                {
+                                    match result {
+                                        Ok((plain, signer)) => {
+                                            bubble.text = plain;
+                                            bubble.secure = Secure::Encrypted { signer };
+                                        }
+                                        Err(e) => bubble.secure = Secure::Failed(e),
+                                    }
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    }
                 }
             }
             Event::Peers(id, peers) => {
@@ -348,11 +493,18 @@ impl Workspace {
 
     /// Opens the connection `id` again with what it was created with. Chats and logs are kept.
     pub fn reconnect(&mut self, id: ConnId, cx: &mut Context<Self>) {
-        let Some(conn) = self.conn_mut(id) else { return };
+        let Some(conn) = self.conn_mut(id) else {
+            return;
+        };
         if conn.status == Status::Connecting || conn.status == Status::Listening {
             return;
         }
-        conn.status = if conn.listen {Status::Listening} else {Status::Connecting};
+        conn.status = if conn.listen {
+            Status::Listening
+        } else {
+            Status::Connecting
+        };
+
         // the settings the Node had are kept: if it announces other ones, the difference is logged
         conn.latency = None;
         conn.log.push("Reconnecting".into());
@@ -394,7 +546,7 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Saved connections survive a restart, temporary ones do not.
+    /// Only saved connections survive a restart
     pub fn set_temporary(&mut self, id: ConnId, temporary: bool, cx: &mut Context<Self>) {
         if let Some(conn) = self.conn_mut(id) {
             conn.temporary = temporary;
@@ -420,7 +572,7 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The connect sheet, filled with what connection `id` has now.
+    /// the connect sheet, filled with what connection id has now
     pub fn edit_sheet(&mut self, id: ConnId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(conn) = self.conns.iter().find(|c| c.id == id).cloned() else {
             return;
@@ -461,9 +613,11 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Asks the Node for the ID. The Node has the last word: its answer is shown in the log.
+    /// Asks the Node for the ID and answer is shown in the log
     pub fn submit_id_sheet(&mut self, cx: &mut Context<Self>) {
-        let Some(sheet) = &mut self.id_sheet else { return };
+        let Some(sheet) = &mut self.id_sheet else {
+            return;
+        };
         let new_id = sheet.input.read(cx).value().trim().to_string();
         let online = self
             .conns
@@ -536,23 +690,92 @@ impl Workspace {
             .arch
             .needs_destination()
             .then(|| dest.trim().to_string());
-        let _ = self.commands.send(Command::Send {
-            id,
-            text: text.clone(),
-            dest,
-        });
-        if let Some(conn) = self.conn_mut(id) {
-            conn.sent += 1;
+        let choice = conn.gpg.clone();
+        let limit = conn.max_message_len();
+
+        let Some(choice) = choice else {
+            let _ = self.commands.send(Command::Send {
+                id,
+                text: text.clone(),
+                dest,
+            });
+            if let Some(conn) = self.conn_mut(id) {
+                conn.sent += 1;
+                conn.chat.push(Bubble {
+                    text,
+                    mine: true,
+                    verified: true,
+                    to,
+                    secure: Secure::Plain,
+                });
+            }
+            self.composer_error = None;
+            self.composer
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            cx.notify();
+            return;
+        };
+
+        // encrypted: the bubble keeps what was typed, and the message leaves once gpg is done
+        let index = {
+            let Some(conn) = self.conn_mut(id) else {
+                return;
+            };
             conn.chat.push(Bubble {
-                text,
+                text: text.clone(),
                 mine: true,
                 verified: true,
                 to,
+                secure: Secure::Working,
             });
-        }
+            conn.chat.len() - 1
+        };
         self.composer_error = None;
         self.composer
             .update(cx, |input, cx| input.set_value("", window, cx));
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { gpg::encrypt(&choice, &text) })
+                .await
+                .and_then(|sealed| {
+                    if sealed.len() > limit {
+                        Err(format!(
+                            "The encrypted message is {} bytes, the limit is {limit}",
+                            sealed.len()
+                        ))
+                    } else {
+                        Ok(sealed)
+                    }
+                });
+            let _ = this.update(cx, |ws, cx| {
+                let outcome = match &result {
+                    Ok(_) => Secure::Encrypted { signer: None },
+                    Err(e) => Secure::Failed(e.clone()),
+                };
+                if let Some(conn) = ws.conn_mut(id) {
+                    if let Some(bubble) = conn.chat.get_mut(index) {
+                        bubble.secure = outcome;
+                    }
+                    match &result {
+                        Ok(_) => conn.sent += 1,
+                        Err(e) => conn.log.push(format!("Not sent: {e}")),
+                    }
+                }
+                match result {
+                    Ok(sealed) => {
+                        let _ = ws.commands.send(Command::Send {
+                            id,
+                            text: sealed,
+                            dest,
+                        });
+                    }
+                    Err(e) => ws.composer_error = Some(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 

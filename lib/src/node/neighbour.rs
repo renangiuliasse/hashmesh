@@ -323,7 +323,7 @@ impl NeighbourNode {
                 Message::ClientMessage(ClientMessage::ClientRouted(payload)) => {
                     match self.check(&user_id, &payload) {
                         Ok(()) => {
-                            self.route(*payload, None);
+                            self.route((*payload).from_sender(user_id), None);
                             None
                         }
                         Err(reason) => Some(reason),
@@ -527,7 +527,7 @@ impl NeighbourNode {
         match next {
             Next::Drop => {}
             Next::Deliver(outbox) => {
-                let delivery = NodeMessage::Delivery(Box::new(payload.into_encrypted()));
+                let delivery = NodeMessage::Delivery(Box::new(payload.into_delivery()));
                 if let Ok(frame) = encode(&Message::NodeMessage(delivery)) {
                     let _ = outbox.try_send(frame);
                 }

@@ -39,6 +39,7 @@ async fn users_on_the_same_node_talk_without_pairing() {
     let delivery = recv_delivery(&mut bob_stream).await;
     assert_eq!(text_of(&delivery.encrypted_message), "hi bob");
     assert_eq!(delivery.mac, mac_of(1));
+    assert_eq!(delivery.sender_id, alice.id());
 
     // the sender isn't revealed, and nobody else gets it
     assert_silent(&mut alice_stream).await;
@@ -104,6 +105,8 @@ async fn messages_cross_paired_nodes() {
     post(&mut alice_stream, bob.id(), "across nodes", 1).await;
     let delivery = recv_delivery(&mut bob_stream).await;
     assert_eq!(text_of(&delivery.encrypted_message), "across nodes");
+    // the ID travels with the message between the Nodes
+    assert_eq!(delivery.sender_id, alice.id());
 
     post(&mut bob_stream, alice.id(), "and back", 2).await;
     assert_eq!(

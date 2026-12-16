@@ -33,7 +33,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::model::{Arch, Bubble, ConnId, Status};
+use crate::model::{Arch, Bubble, ConnId, Secure, Status};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -241,6 +241,7 @@ pub fn open(key: &str, message: &EncryptedMessage, mac: &MAC) -> Bubble {
         mine: false,
         verified: verify_mac(key.as_bytes(), message, mac),
         to: None,
+        secure: Secure::Plain,
     }
 }
 
@@ -294,7 +295,8 @@ async fn node_session(
             loop {
                 match recv_message(&mut reader).await? {
                     Message::NodeMessage(NodeMessage::Delivery(payload)) => {
-                        let bubble = open(&key, &payload.encrypted_message, &payload.mac);
+                        let mut bubble = open(&key, &payload.encrypted_message, &payload.mac);
+                        bubble.to = Some(id_to_string(&payload.sender_id));
                         let _ = events.send(Event::Incoming(id, bubble));
                     }
                     Message::NodeMessage(NodeMessage::Disconnect(reason)) => {
@@ -457,7 +459,8 @@ async fn open_mesh(id: ConnId, user_id: &str, key: String, events: &Events) -> R
             while let Some(event) = flood.recv().await {
                 let note = match event {
                     FloodEvent::Delivered(payload) => {
-                        let bubble = open(&key, &payload.encrypted_message, &payload.mac);
+                        let mut bubble = open(&key, &payload.encrypted_message, &payload.mac);
+                        bubble.to = Some(id_to_string(&payload.sender_id));
                         let _ = events.send(Event::Incoming(id, bubble));
                         continue;
                     }
@@ -588,7 +591,9 @@ mod tests {
             me: None,
         })
         .unwrap();
-        wait_for(&mut events, &rt, |e| matches!(e, Event::Status(1, Status::Online)));
+        wait_for(&mut events, &rt, |e| {
+            matches!(e, Event::Status(1, Status::Online))
+        });
 
         let settings = NodeSettings::new(NodePossibleArchitecture::Shout).with_rate_limit(7);
         assert!(node.reload(settings, "rules changed").unwrap());
@@ -603,7 +608,9 @@ mod tests {
         });
         assert_eq!(reason.as_deref(), Some("rules changed"));
         // it ended well, so it is Closed and not Failed
-        wait_for(&mut events, &rt, |e| matches!(e, Event::Status(1, Status::Closed)));
+        wait_for(&mut events, &rt, |e| {
+            matches!(e, Event::Status(1, Status::Closed))
+        });
     }
 
     #[test]

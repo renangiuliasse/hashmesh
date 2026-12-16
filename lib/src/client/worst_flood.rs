@@ -32,7 +32,7 @@ use crate::{
         p2p::{EncryptedMessage, MAC, UserID},
         send_default_hanshake, treat_incoming_default_handshake,
     },
-    payload::{EncryptedPayload, SeenCache, dedup_key},
+    payload::{DeliveredPayload, SeenCache, dedup_key},
     session::{Outbox, encode, lock, recv_message, spawn_writer},
 };
 
@@ -107,7 +107,7 @@ pub fn answer_fields_request(
 #[derive(Debug, PartialEq)]
 pub enum FloodEvent {
     /// A message landed on this user.
-    Delivered(Box<EncryptedPayload>),
+    Delivered(Box<DeliveredPayload>),
     /// A paired user paired with us / went away.
     Paired(UserID),
     Unpaired(UserID),
@@ -364,9 +364,16 @@ impl WorstFloodPeer {
         }
 
         if payload.dest_id == own_id {
-            let landed = Box::new(EncryptedPayload::new(
+            // whoever started the flood is the first one in the list (a claim, like everything a peer says)
+            let sender = payload
+                .ignore_uid_list
+                .first()
+                .copied()
+                .unwrap_or([0; crate::USER_ID_SIZE]);
+            let landed = Box::new(DeliveredPayload::new(
                 payload.encrypted_message,
                 payload.mac,
+                sender,
             ));
             let _ = self.inner.events.send(FloodEvent::Delivered(landed)).await;
             return;

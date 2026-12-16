@@ -36,7 +36,7 @@ use crate::{
     BUFFER_DEFAULT_SIZE, DenialReasonMessage, MESSAGE_MAX_SIZE, Message, NodePossibleArchitecture,
     Ping, SoftwareVersion,
     client::{ClientDefaultHandshake, ClientMessage, p2p::UserID},
-    payload::{EncryptedPayload, RoutedPayload},
+    payload::{DeliveredPayload, RoutedPayload},
     session::{recv_message, send_message},
 };
 
@@ -258,8 +258,8 @@ pub enum NodeMessage {
     UserAnnounce(UserAnnounce),
     /// `{ encrypted_msg, MAC, dest }`, Node-to-Node message that is on its way to `dest`.
     Route(Box<RoutedPayload>),
-    /// `{ encrypted_msg, MAC }`, a Node delivering a message to a user.
-    Delivery(Box<EncryptedPayload>),
+    /// `{ encrypted_msg, MAC, sender }`, a Node delivering a message to a user.
+    Delivery(Box<DeliveredPayload>),
 }
 impl NodeMessage {
     pub fn build_ack(server_config: NodeSettings) -> NodeAckResponse {
@@ -545,8 +545,8 @@ mod tests {
 
     #[test]
     fn user_ids_are_checked_strictly() {
-        let loose = NodeSettings::new(NodePossibleArchitecture::Shout)
-            .with_userid_format_rule(".*");
+        let loose =
+            NodeSettings::new(NodePossibleArchitecture::Shout).with_userid_format_rule(".*");
         let empty = [0u8; USER_ID_SIZE];
         assert_eq!(loose.check_user_id(&empty), Err("User ID is empty"));
 
@@ -567,8 +567,8 @@ mod tests {
         assert!(loose.check_user_id(&[b'a'; USER_ID_SIZE]).is_ok());
 
         // a rule that only matches part of the ID is not enough
-        let partial = NodeSettings::new(NodePossibleArchitecture::Shout)
-            .with_userid_format_rule("[a-z]{3}");
+        let partial =
+            NodeSettings::new(NodePossibleArchitecture::Shout).with_userid_format_rule("[a-z]{3}");
         assert!(partial.check_user_id(&id_from("abc")).is_ok());
         assert!(partial.check_user_id(&id_from("abcd")).is_err());
         assert!(partial.check_user_id(&id_from("1abc")).is_err());
