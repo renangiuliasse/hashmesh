@@ -1,3 +1,4 @@
 [workspace]
 resolver = "3"
-members = ["lib", "node"]
+members = ["lib", "node", "client"]
+default-members = ["lib", "node"]
