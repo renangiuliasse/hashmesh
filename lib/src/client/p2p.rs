@@ -16,7 +16,7 @@ use tokio::{
 };
 
 use crate::{
-    BUFFER_DEFAULT_SIZE, ClientPossibleArchitecture, DenialReasonMessage, MAC_SIZE,
+    BUFFER_DEFAULT_SIZE, ClientPossibleArchitecture, DenialReason, DenialReasonMessage, MAC_SIZE,
     MESSAGE_MAX_SIZE, SoftwareVersion, USER_ID_SIZE,
     client::{ClientMessage, User},
 };
@@ -199,7 +199,9 @@ pub async fn treat_incoming_p2p_handshake(
         );
 
         // on denial, the peer gets the reason
-        let denial = ClientMessage::ClientDenial(DenialReasonMessage::new(reason.clone()));
+        let denial = ClientMessage::ClientDenial(DenialReasonMessage::new(
+            DenialReason::PeerVersionMismatch,
+        ));
         if let Ok(bytes) = ClientMessage::serialize(&denial) {
             let _ = stream.write_all(&bytes).await;
             let _ = stream.flush().await;

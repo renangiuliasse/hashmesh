@@ -9,7 +9,7 @@ use std::{
 };
 
 use lib::{
-    BUFFER_DEFAULT_SIZE, MESSAGE_MAX_SIZE, Message, USER_ID_SIZE,
+    BUFFER_DEFAULT_SIZE, DenialReasonMessage, MESSAGE_MAX_SIZE, Message, USER_ID_SIZE,
     client::{
         ClientMessage, PING_TIMEOUT, User, id_to_string,
         p2p::{
@@ -70,6 +70,7 @@ pub enum Command {
 pub enum Event {
     Status(ConnId, Status),
     Node(ConnId, NodeSettings),
+    NodeRefused(ConnId, DenialReasonMessage),
     Incoming(ConnId, Bubble),
     Peers(ConnId, Vec<String>),
     Latency(ConnId, Duration),
@@ -240,6 +241,7 @@ pub fn open(key: &str, message: &EncryptedMessage, mac: &MAC) -> Bubble {
         text: String::from_utf8_lossy(&message[..message_len(message)]).into_owned(),
         mine: false,
         verified: verify_mac(key.as_bytes(), message, mac),
+        node_refused: false,
         to: None,
         secure: Secure::Plain,
     }
@@ -309,6 +311,10 @@ async fn node_session(
                     }
                     Message::NodeMessage(NodeMessage::Denial(denial)) => {
                         let _ = events.send(Event::Log(id, format!("Node refused: {denial}")));
+                        let _ = events.send(Event::NodeRefused(
+                            id,
+                            DenialReasonMessage::new(denial.reason()),
+                        ));
                     }
                     other => {
                         let _ = events.send(Event::Log(id, format!("Ignored {other:?}")));
@@ -596,7 +602,7 @@ mod tests {
         });
 
         let settings = NodeSettings::new(NodePossibleArchitecture::Shout).with_rate_limit(7);
-        assert!(node.reload(settings, "rules changed").unwrap());
+        assert!(node.reload(settings).unwrap());
 
         let mut reason = None;
         wait_for(&mut events, &rt, |e| match e {
@@ -606,7 +612,10 @@ mod tests {
             }
             _ => false,
         });
-        assert_eq!(reason.as_deref(), Some("rules changed"));
+        assert_eq!(
+            reason,
+            Some(lib::DenialReason::NodeSettingsChanged.to_string())
+        );
         // it ended well, so it is Closed and not Failed
         wait_for(&mut events, &rt, |e| {
             matches!(e, Event::Status(1, Status::Closed))

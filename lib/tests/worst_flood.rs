@@ -279,7 +279,7 @@ fn fields_request_for_nothing_we_have_is_answered_with_no() {
     };
 
     let denial = answer_fields_request(&request, &names(&["nickname"]), &[]).unwrap_err();
-    assert_eq!(denial.reason(), "no");
+    assert_eq!(denial.reason(), lib::DenialReason::Impossible);
 }
 
 #[test]
@@ -336,7 +336,7 @@ async fn a_peer_can_deny_a_fields_request() {
         a.next_event().await,
         FloodEvent::FieldsDenied {
             from: b.peer.own_id(),
-            reason: "no".to_string()
+            reason: lib::DenialReason::Impossible
         }
     );
 }

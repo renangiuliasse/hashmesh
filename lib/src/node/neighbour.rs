@@ -28,11 +28,10 @@ use tokio::{
 };
 
 use crate::{
-    Message, NodePossibleArchitecture,
+    DenialReason, Message, NodePossibleArchitecture,
     client::{ClientMessage, p2p::UserID},
     node::{
-        DEFAULT_RELOAD_NOTICE, NodeAckResponse, NodeHandshake, NodeMessage, NodeSettings,
-        RateLimiter, UserAnnounce,
+        NodeAckResponse, NodeHandshake, NodeMessage, NodeSettings, RateLimiter, UserAnnounce,
         log::{NodeLog, id_text, quoted},
         node_initiate_handshake, node_respond_handshake, process_user_handshake,
     },
@@ -69,8 +68,8 @@ struct State {
 struct Inner {
     settings: Mutex<Arc<NodeSettings>>,
     state: Mutex<State>,
-    /// Reloads publish here the reason users are disconnected with.
-    notices: broadcast::Sender<Arc<str>>,
+    /// Reloads publish here, and every user is disconnected with [DenialReason::NodeSettingsChanged].
+    notices: broadcast::Sender<()>,
     log: NodeLog,
 }
 
@@ -121,7 +120,7 @@ impl NeighbourNode {
     /// Changes the settings of the running Node. When they differ from the current ones, every user connected
     /// to this Node is told `notice` and disconnected (users keep the settings they got in their handshake, so
     /// they must join again to learn the new ones). Pairings with other Nodes stay. Returns whether anything changed.
-    pub fn reload(&self, mut new: NodeSettings, notice: &str) -> Result<bool, Error> {
+    pub fn reload(&self, mut new: NodeSettings) -> Result<bool, Error> {
         new.architecture = NodePossibleArchitecture::Neighbour;
         new.validate()?;
         {
@@ -138,7 +137,7 @@ impl NeighbourNode {
             "settings reloaded, disconnecting {} user(s)",
             self.local_user_count()
         ));
-        let _ = self.inner.notices.send(Arc::from(notice));
+        let _ = self.inner.notices.send(());
         Ok(true)
     }
 
@@ -261,15 +260,13 @@ impl NeighbourNode {
         }
     }
 
-    fn admit(&self, id: &UserID) -> Result<(), String> {
+    fn admit(&self, id: &UserID) -> Result<(), DenialReason> {
         let state = lock(&self.inner.state);
         if state.local_users.contains_key(id) {
-            return Err("A user with this ID is already connected".to_string());
+            return Err(DenialReason::UserIDAlreadyConnected);
         }
         match self.settings().user_count {
-            Some(max) if state.local_users.len() >= max as usize => {
-                Err("This Node is full".to_string())
-            }
+            Some(max) if state.local_users.len() >= max as usize => Err(DenialReason::NodeFull),
             _ => Ok(()),
         }
     }
@@ -279,7 +276,7 @@ impl NeighbourNode {
         mut user_id: UserID,
         stream: TcpStream,
         addr: String,
-        mut notices: broadcast::Receiver<Arc<str>>,
+        mut notices: broadcast::Receiver<()>,
     ) -> Result<(), Error> {
         let log = &self.inner.log;
         let (mut reader, writer) = stream.into_split();
@@ -313,8 +310,9 @@ impl NeighbourNode {
                     Err(_) => break "the peer closed the connection",
                 },
                 notice = notices.recv() => {
-                    let reason = notice.map_or_else(|_| DEFAULT_RELOAD_NOTICE.into(), |n| n.to_string());
-                    let _ = outbox.try_send(encode(&NodeMessage::disconnect(reason))?);
+                    // a lagged channel is a notice too
+                    let _ = notice;
+                    let _ = outbox.try_send(encode(&NodeMessage::disconnect(DenialReason::NodeSettingsChanged))?);
                     break "the settings of the Node changed";
                 }
             };
@@ -350,14 +348,14 @@ impl NeighbourNode {
                         Err(reason) => Some(reason),
                     }
                 }
-                _ => Some("Unexpected message"),
+                _ => Some(DenialReason::UnexpectedMessage),
             };
             if let Some(reason) = denied {
                 let _ = outbox.try_send(encode(&NodeMessage::denial(reason))?);
                 strikes += 1;
                 if strikes >= MAX_STRIKES {
                     let _ = outbox.try_send(encode(&NodeMessage::disconnect(
-                        "Too many invalid messages",
+                        DenialReason::TooManyInvalidMessages,
                     ))?);
                     break "too many invalid messages";
                 }
@@ -380,7 +378,7 @@ impl NeighbourNode {
 
     /// Gives the local user `old` the ID `new`, if the Node accepts it and nobody it knows has it.
     /// Paired Nodes are told about the new ID (there is no way to tell them the old one is gone).
-    fn rename(&self, old: &UserID, new: UserID, outbox: &Outbox) -> Result<(), &'static str> {
+    fn rename(&self, old: &UserID, new: UserID, outbox: &Outbox) -> Result<(), DenialReason> {
         self.settings().check_user_id(&new)?;
         if new == *old {
             return Ok(());
@@ -388,7 +386,7 @@ impl NeighbourNode {
         {
             let mut state = lock(&self.inner.state);
             if state.known_users.contains_key(&new) {
-                return Err("A user with this ID already exists");
+                return Err(DenialReason::UserIDAlreadyConnected);
             }
             state.local_users.remove(old);
             state.known_users.remove(old);
@@ -448,25 +446,23 @@ impl NeighbourNode {
     }
 
     /// Verifies a message of a user against the settings of the Node.
-    fn check(&self, sender: &UserID, payload: &RoutedPayload) -> Result<(), &'static str> {
+    fn check(&self, sender: &UserID, payload: &RoutedPayload) -> Result<(), DenialReason> {
         let len = payload.message_len();
         if len == 0 {
-            return Err("Empty message");
+            return Err(DenialReason::EmptyMessage);
         }
         if len > self.settings().max_message_length as usize {
-            return Err("Message is longer than this Node's max_message_length");
+            return Err(DenialReason::MessageTooLong);
         }
-        self.settings()
-            .check_user_id(&payload.dest_id)
-            .map_err(|_| "Destination ID is not valid for this Node")?;
+        self.settings().check_user_id(&payload.dest_id)?;
         if payload.dest_id == *sender {
-            return Err("Can't send a message to yourself");
+            return Err(DenialReason::MessageToSelf);
         }
         if !lock(&self.inner.state)
             .limiter
             .check(*sender, Instant::now())
         {
-            return Err("Rate limit exceeded");
+            return Err(DenialReason::RateLimitExceeded);
         }
         Ok(())
     }

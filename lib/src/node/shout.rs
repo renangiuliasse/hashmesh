@@ -25,10 +25,10 @@ use tokio::{
 };
 
 use crate::{
-    Message, NodePossibleArchitecture,
+    DenialReason, Message, NodePossibleArchitecture,
     client::{ClientMessage, p2p::UserID},
     node::{
-        DEFAULT_RELOAD_NOTICE, NodeAckResponse, NodeMessage, NodeSettings, RateLimiter,
+        NodeAckResponse, NodeMessage, NodeSettings, RateLimiter,
         log::{NodeLog, id_text, quoted},
         process_user_handshake,
     },
@@ -40,8 +40,8 @@ struct Inner {
     settings: Mutex<Arc<NodeSettings>>,
     users: Mutex<HashMap<UserID, Outbox>>,
     limiter: Mutex<RateLimiter>,
-    /// Reloads publish here the reason users are disconnected with.
-    notices: broadcast::Sender<Arc<str>>,
+    /// Reloads publish here, and every user is disconnected with [DenialReason::NodeSettingsChanged].
+    notices: broadcast::Sender<()>,
     log: NodeLog,
 }
 
@@ -86,7 +86,7 @@ impl ShoutNode {
     /// Changes the settings of the running Node. When they differ from the current ones, every connected user
     /// is told `notice` and disconnected (users keep the settings they got in their handshake, so they must
     /// join again to learn the new ones). Returns whether anything changed.
-    pub fn reload(&self, mut new: NodeSettings, notice: &str) -> Result<bool, Error> {
+    pub fn reload(&self, mut new: NodeSettings) -> Result<bool, Error> {
         new.architecture = NodePossibleArchitecture::Shout;
         new.validate()?;
         {
@@ -101,7 +101,7 @@ impl ShoutNode {
             "settings reloaded, disconnecting {} user(s)",
             self.user_count()
         ));
-        let _ = self.inner.notices.send(Arc::from(notice));
+        let _ = self.inner.notices.send(());
         Ok(true)
     }
 
@@ -193,8 +193,9 @@ impl ShoutNode {
                     Err(_) => break "the peer closed the connection",
                 },
                 notice = notices.recv() => {
-                    let reason = notice.map_or_else(|_| DEFAULT_RELOAD_NOTICE.into(), |n| n.to_string());
-                    let _ = outbox.try_send(encode(&NodeMessage::disconnect(reason))?);
+                    // a lagged channel is a notice too
+                    let _ = notice;
+                    let _ = outbox.try_send(encode(&NodeMessage::disconnect(DenialReason::NodeSettingsChanged))?);
                     break "the settings of the Node changed";
                 }
             };
@@ -230,14 +231,14 @@ impl ShoutNode {
                         Err(reason) => Some(reason),
                     }
                 }
-                _ => Some("Unexpected message"),
+                _ => Some(DenialReason::UnexpectedMessage),
             };
             if let Some(reason) = denied {
                 let _ = outbox.try_send(encode(&NodeMessage::denial(reason))?);
                 strikes += 1;
                 if strikes >= MAX_STRIKES {
                     let _ = outbox.try_send(encode(&NodeMessage::disconnect(
-                        "Too many invalid messages",
+                        DenialReason::TooManyInvalidMessages,
                     ))?);
                     break "too many invalid messages";
                 }
@@ -254,26 +255,26 @@ impl ShoutNode {
         Ok(())
     }
 
-    fn admit(&self, id: &UserID) -> Result<(), String> {
+    fn admit(&self, id: &UserID) -> Result<(), DenialReason> {
         let users = lock(&self.inner.users);
         if users.contains_key(id) {
-            return Err("A user with this ID is already connected".to_string());
+            return Err(DenialReason::UserIDAlreadyConnected);
         }
         match self.settings().user_count {
-            Some(max) if users.len() >= max as usize => Err("This Node is full".to_string()),
+            Some(max) if users.len() >= max as usize => Err(DenialReason::NodeFull),
             _ => Ok(()),
         }
     }
 
     /// Gives the user `old` the ID `new`, if the Node accepts it and nobody else has it.
-    fn rename(&self, old: &UserID, new: UserID, outbox: &Outbox) -> Result<(), &'static str> {
+    fn rename(&self, old: &UserID, new: UserID, outbox: &Outbox) -> Result<(), DenialReason> {
         self.settings().check_user_id(&new)?;
         let mut users = lock(&self.inner.users);
         if new == *old {
             return Ok(());
         }
         if users.contains_key(&new) {
-            return Err("A user with this ID is already connected");
+            return Err(DenialReason::UserIDAlreadyConnected);
         }
         users.remove(old);
         users.insert(new, outbox.clone());
@@ -292,16 +293,16 @@ impl ShoutNode {
     }
 
     /// Verifies a message against the settings of the Node.
-    fn check(&self, sender: &UserID, payload: &EncryptedPayload) -> Result<(), &'static str> {
+    fn check(&self, sender: &UserID, payload: &EncryptedPayload) -> Result<(), DenialReason> {
         let len = payload.message_len();
         if len == 0 {
-            return Err("Empty message");
+            return Err(DenialReason::EmptyMessage);
         }
         if len > self.settings().max_message_length as usize {
-            return Err("Message is longer than this Node's max_message_length");
+            return Err(DenialReason::MessageTooLong);
         }
         if !lock(&self.inner.limiter).check(*sender, Instant::now()) {
-            return Err("Rate limit exceeded");
+            return Err(DenialReason::RateLimitExceeded);
         }
         Ok(())
     }

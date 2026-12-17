@@ -51,7 +51,7 @@ mod general_client_tests {
 
         let user = User::new();
         let messages = vec![
-            ClientMessage::ClientDenial(DenialReasonMessage::new("no")),
+            ClientMessage::ClientDenial(DenialReasonMessage::new(lib::DenialReason::Impossible)),
             ClientMessage::build_shout([1; 2048], [2; 64]),
             ClientMessage::build_routed([1; 2048], [2; 64], user.id()),
             ClientMessage::ClientFloodPayload(Box::new(FloodPayload::new(

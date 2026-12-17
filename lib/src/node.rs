@@ -33,8 +33,8 @@ use tokio::{
 
 use self::log::{NodeLog, quoted};
 use crate::{
-    BUFFER_DEFAULT_SIZE, DenialReasonMessage, MESSAGE_MAX_SIZE, Message, NodePossibleArchitecture,
-    Ping, SoftwareVersion,
+    BUFFER_DEFAULT_SIZE, DenialReason, DenialReasonMessage, MESSAGE_MAX_SIZE, Message,
+    NodePossibleArchitecture, Ping, SoftwareVersion,
     client::{ClientDefaultHandshake, ClientMessage, p2p::UserID},
     payload::{DeliveredPayload, RoutedPayload},
     session::{recv_message, send_message},
@@ -46,8 +46,6 @@ pub mod shout;
 
 /// UUID v7 (without hyphens), the default rule that User IDs have to follow.
 pub const DEFAULT_USERID_FORMAT_RULE: &str = "^[0-9a-f]{12}7[0-9a-f]{3}[89ab][0-9a-f]{15}$";
-/// What users are told when a Node disconnects them because its settings changed.
-pub const DEFAULT_RELOAD_NOTICE: &str = "Node changed its settings/rules. Please reconnect";
 /// The status a Node answers a Node-to-Node handshake with when it is accepted.
 pub const NODE_HANDSHAKE_OK: &str = "ok";
 
@@ -140,25 +138,25 @@ impl NodeSettings {
     /// - has nothing but null padding after its text (no null bytes in the middle)
     /// - is made of printable ASCII only (no spaces, control characters or multi-byte characters)
     /// - matches the whole `userid_format_rule` (the rule is anchored, a partial match is not enough)
-    pub fn check_user_id(&self, id: &UserID) -> Result<(), &'static str> {
+    pub fn check_user_id(&self, id: &UserID) -> Result<(), DenialReason> {
         let end = id.iter().position(|b| *b == 0).unwrap_or(id.len());
         let (text, padding) = id.split_at(end);
         if text.is_empty() {
-            return Err("User ID is empty");
+            return Err(DenialReason::EmptyUserID);
         }
         if padding.iter().any(|b| *b != 0) {
-            return Err("User ID has data after its padding");
+            return Err(DenialReason::UserIDHasDataAfterPadding);
         }
         if !text.iter().all(|b| (0x21..=0x7e).contains(b)) {
-            return Err("User ID must be printable ASCII");
+            return Err(DenialReason::UserIDNotPrintableAscii);
         }
-        let text = std::str::from_utf8(text).map_err(|_| "User ID must be printable ASCII")?;
+        let text = std::str::from_utf8(text).map_err(|_| DenialReason::UserIDNotPrintableAscii)?;
         let rule = anchored_rule(&self.userid_format_rule)
-            .map_err(|_| "This Node has an invalid userid_format_rule")?;
+            .map_err(|_| DenialReason::NodeInvalidUserIDFormatRule)?;
         if rule.is_match(text) {
             Ok(())
         } else {
-            Err("User ID doesn't follow this Node's userid_format_rule")
+            Err(DenialReason::UserIDBreaksFormatRule)
         }
     }
 
@@ -266,12 +264,12 @@ impl NodeMessage {
         NodeAckResponse { server_config }
     }
 
-    pub fn denial(reason: impl Into<String>) -> Message {
+    pub fn denial(reason: DenialReason) -> Message {
         Message::NodeMessage(NodeMessage::Denial(DenialReasonMessage::new(reason)))
     }
 
     /// The last thing a Node tells a user it is about to disconnect.
-    pub fn disconnect(reason: impl Into<String>) -> Message {
+    pub fn disconnect(reason: DenialReason) -> Message {
         Message::NodeMessage(NodeMessage::Disconnect(DenialReasonMessage::new(reason)))
     }
 }
@@ -330,7 +328,7 @@ pub async fn handle_user_handshake_with<F>(
     admission: F,
 ) -> Result<(&mut TcpStream, ClientDefaultHandshake), Error>
 where
-    F: FnOnce(&ClientDefaultHandshake) -> Result<(), String>,
+    F: FnOnce(&ClientDefaultHandshake) -> Result<(), DenialReason>,
 {
     let wait = server_info.server_config.handshake_timeout();
     let message = timeout(wait, recv_message(stream))
@@ -359,16 +357,12 @@ pub async fn process_user_handshake<F>(
     admission: F,
 ) -> Result<(&mut TcpStream, ClientDefaultHandshake), Error>
 where
-    F: FnOnce(&ClientDefaultHandshake) -> Result<(), String>,
+    F: FnOnce(&ClientDefaultHandshake) -> Result<(), DenialReason>,
 {
     let config = &server_info.server_config;
 
     if handshake.get_version() != SoftwareVersion::project_version() {
-        return deny(
-            stream,
-            "Software version of this Node and connecting peer is mismatched",
-        )
-        .await;
+        return deny(stream, DenialReason::NodeAndClientVersionMismatch).await;
     }
 
     if handshake.get_target_type().to_node() != Some(config.architecture) {
@@ -387,7 +381,7 @@ where
     }
 
     if let Err(reason) = admission(&handshake) {
-        return deny(stream, &reason).await;
+        return deny(stream, reason).await;
     }
 
     let answer = Message::NodeMessage(NodeMessage::NodeAckResponse(server_info));
@@ -398,7 +392,7 @@ where
 
 async fn deny<'a>(
     stream: &'a mut TcpStream,
-    reason: &str,
+    reason: DenialReason,
 ) -> Result<(&'a mut TcpStream, ClientDefaultHandshake), Error> {
     send_message(stream, &NodeMessage::denial(reason)).await?;
     Err(Error::new(Other, reason.to_string()))
@@ -502,16 +496,16 @@ pub async fn node_respond_handshake(
     architecture: NodePossibleArchitecture,
 ) -> Result<(), Error> {
     let denial = if incoming.version != SoftwareVersion::project_version() {
-        Some("Software version of this Node and the pairing one is mismatched")
+        Some(DenialReason::NodeVersionMismatch)
     } else if incoming.architecture != architecture {
-        Some("Nodes of different types can't pair")
+        Some(DenialReason::NodeTypeMismatch)
     } else {
         None
     };
 
     if let Some(reason) = denial {
         send_message(stream, &NodeMessage::denial(reason)).await?;
-        return Err(Error::new(Other, reason));
+        return Err(Error::new(Other, reason.to_string()));
     }
 
     send_message(
@@ -548,19 +542,19 @@ mod tests {
         let loose =
             NodeSettings::new(NodePossibleArchitecture::Shout).with_userid_format_rule(".*");
         let empty = [0u8; USER_ID_SIZE];
-        assert_eq!(loose.check_user_id(&empty), Err("User ID is empty"));
+        assert_eq!(loose.check_user_id(&empty), Err(DenialReason::EmptyUserID));
 
         let mut nul_inside = id_from("ab");
         nul_inside[4] = b'c';
         assert_eq!(
             loose.check_user_id(&nul_inside),
-            Err("User ID has data after its padding")
+            Err(DenialReason::UserIDHasDataAfterPadding)
         );
 
         for bad in ["has space", "tab\there", "caf\u{e9}"] {
             assert_eq!(
                 loose.check_user_id(&id_from(bad)),
-                Err("User ID must be printable ASCII"),
+                Err(DenialReason::UserIDNotPrintableAscii),
                 "{bad}"
             );
         }

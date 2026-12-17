@@ -278,14 +278,16 @@ async fn rate_limit_max_length_and_capacity_apply_to_neighbour_users_too() {
     );
 
     post(&mut alice_stream, bob.id(), "again", 2).await;
-    assert_eq!(recv_denial(&mut alice_stream).await, "Rate limit exceeded");
+    assert_eq!(
+        recv_denial(&mut alice_stream).await,
+        lib::DenialReason::RateLimitExceeded
+    );
 
     tokio::time::sleep(Duration::from_millis(1100)).await;
     post(&mut alice_stream, bob.id(), "123456789", 3).await;
-    assert!(
-        recv_denial(&mut alice_stream)
-            .await
-            .contains("max_message_length")
+    assert_eq!(
+        recv_denial(&mut alice_stream).await,
+        lib::DenialReason::MessageTooLong
     );
     assert_silent(&mut bob_stream).await;
 
@@ -307,8 +309,6 @@ async fn neighbour_node_only_serves_neighbour() {
 
 #[tokio::test]
 async fn reload_disconnects_users_but_keeps_pairings() {
-    use lib::node::DEFAULT_RELOAD_NOTICE;
-
     let (a, a_addr) = start(settings()).await;
     let (b, _b_addr) = start(settings()).await;
     a.pair_with(_b_addr.clone()).await.unwrap();
@@ -318,23 +318,17 @@ async fn reload_disconnects_users_but_keeps_pairings() {
     .await;
 
     let mut user = join(&a_addr, &User::new(), Arch::Neighbour).await;
-    assert!(
-        a.reload(settings().with_rate_limit(3), DEFAULT_RELOAD_NOTICE)
-            .unwrap()
-    );
+    assert!(a.reload(settings().with_rate_limit(3)).unwrap());
     let Message::NodeMessage(NodeMessage::Disconnect(reason)) = recv(&mut user).await else {
         panic!("expected a disconnect notice");
     };
-    assert_eq!(reason.reason(), DEFAULT_RELOAD_NOTICE);
+    assert_eq!(reason.reason(), lib::DenialReason::NodeSettingsChanged);
     eventually("the user to be gone", || a.local_user_count() == 0).await;
     assert_eq!(a.neighbour_count(), 1);
     assert_eq!(a.settings().rate_limit, 3);
 
     // no change, nobody is disconnected
     let _user = join(&a_addr, &User::new(), Arch::Neighbour).await;
-    assert!(
-        !a.reload(settings().with_rate_limit(3), DEFAULT_RELOAD_NOTICE)
-            .unwrap()
-    );
+    assert!(!a.reload(settings().with_rate_limit(3)).unwrap());
     assert_eq!(a.local_user_count(), 1);
 }

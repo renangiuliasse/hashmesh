@@ -1234,13 +1234,18 @@ fn bubble(index: usize, b: &Bubble) -> impl IntoElement {
         })
         .child(
             div()
+                .id(SharedString::from(format!("msg-{index}")))
                 .max_w(relative(0.7))
                 .min_w_0()
                 .px_3()
                 .py_1p5()
                 .rounded(px(16.))
                 .bg(if b.mine {
-                    theme::blue()
+                    if b.node_refused {
+                        theme::red()
+                    } else {
+                        theme::blue()
+                    }
                 } else {
                     theme::raised()
                 })

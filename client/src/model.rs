@@ -81,6 +81,7 @@ pub struct Bubble {
     pub text: String,
     pub mine: bool,
     pub verified: bool,
+    pub node_refused: bool,
     /// who sent it (for incoming messages) or who it was sent to
     pub to: Option<String>,
     pub secure: Secure,

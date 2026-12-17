@@ -91,7 +91,10 @@ async fn rate_limit_denies_messages_sent_too_fast() {
     shout(&mut spammer, "first", 1).await;
     shout(&mut spammer, "second", 2).await;
 
-    assert_eq!(recv_denial(&mut spammer).await, "Rate limit exceeded");
+    assert_eq!(
+        recv_denial(&mut spammer).await,
+        lib::DenialReason::RateLimitExceeded
+    );
     // only the first one was broadcast
     let delivery = recv_delivery(&mut listener).await;
     assert_eq!(text_of(&delivery.encrypted_message), "first");
@@ -126,10 +129,9 @@ async fn max_message_length_is_enforced() {
     );
 
     shout(&mut sender, "0123456789A", 2).await;
-    assert!(
-        recv_denial(&mut sender)
-            .await
-            .contains("max_message_length")
+    assert_eq!(
+        recv_denial(&mut sender).await,
+        lib::DenialReason::MessageTooLong
     );
     assert_silent(&mut listener).await;
 }
@@ -140,7 +142,10 @@ async fn empty_messages_are_denied() {
     let mut sender = join(&addr, &User::new(), Arch::Shout).await;
 
     shout(&mut sender, "", 1).await;
-    assert_eq!(recv_denial(&mut sender).await, "Empty message");
+    assert_eq!(
+        recv_denial(&mut sender).await,
+        lib::DenialReason::EmptyMessage
+    );
 }
 
 #[tokio::test]
@@ -154,7 +159,7 @@ async fn node_denies_users_when_full_and_admits_again_after_someone_leaves() {
     let Message::NodeMessage(NodeMessage::Denial(denial)) = answer else {
         panic!("expected a denial, got {answer:?}");
     };
-    assert_eq!(denial.reason(), "This Node is full");
+    assert_eq!(denial.reason(), lib::DenialReason::NodeFull);
     assert_eq!(node.user_count(), 2);
 
     drop(first);
@@ -173,7 +178,7 @@ async fn node_denies_an_id_that_is_already_connected() {
     let Message::NodeMessage(NodeMessage::Denial(denial)) = answer else {
         panic!("expected a denial, got {answer:?}");
     };
-    assert!(denial.reason().contains("already connected"));
+    assert_eq!(denial.reason(), lib::DenialReason::UserIDAlreadyConnected);
     assert_eq!(node.user_count(), 1);
 }
 
@@ -298,14 +303,13 @@ mod set_id {
 
 mod reload {
     use super::*;
-    use lib::node::DEFAULT_RELOAD_NOTICE;
 
     /// What the user is told before the connection ends.
-    async fn disconnect_reason(stream: &mut tokio::net::TcpStream) -> String {
+    async fn disconnect_reason(stream: &mut tokio::net::TcpStream) -> lib::DenialReason {
         let Message::NodeMessage(NodeMessage::Disconnect(reason)) = recv(stream).await else {
             panic!("expected a disconnect notice");
         };
-        reason.reason().to_string()
+        reason.reason()
     }
 
     #[tokio::test]
@@ -314,12 +318,15 @@ mod reload {
         let mut a = join(&addr, &User::new(), Arch::Shout).await;
         let mut b = join(&addr, &User::new(), Arch::Shout).await;
 
-        assert!(
-            node.reload(settings().with_rate_limit(5), DEFAULT_RELOAD_NOTICE)
-                .unwrap()
+        assert!(node.reload(settings().with_rate_limit(5)).unwrap());
+        assert_eq!(
+            disconnect_reason(&mut a).await,
+            lib::DenialReason::NodeSettingsChanged
         );
-        assert_eq!(disconnect_reason(&mut a).await, DEFAULT_RELOAD_NOTICE);
-        assert_eq!(disconnect_reason(&mut b).await, DEFAULT_RELOAD_NOTICE);
+        assert_eq!(
+            disconnect_reason(&mut b).await,
+            lib::DenialReason::NodeSettingsChanged
+        );
         eventually("everybody to be gone", || node.user_count() == 0).await;
         assert_eq!(node.settings().rate_limit, 5);
 
@@ -332,21 +339,12 @@ mod reload {
     }
 
     #[tokio::test]
-    async fn the_notice_is_the_one_given() {
-        let (node, addr) = start(settings()).await;
-        let mut user = join(&addr, &User::new(), Arch::Shout).await;
-        node.reload(settings().with_timeout(9), "maintenance, back soon")
-            .unwrap();
-        assert_eq!(disconnect_reason(&mut user).await, "maintenance, back soon");
-    }
-
-    #[tokio::test]
     async fn unchanged_settings_keep_everybody_connected() {
         let (node, addr) = start(settings()).await;
         let mut a = join(&addr, &User::new(), Arch::Shout).await;
         let mut b = join(&addr, &User::new(), Arch::Shout).await;
 
-        assert!(!node.reload(settings(), DEFAULT_RELOAD_NOTICE).unwrap());
+        assert!(!node.reload(settings()).unwrap());
         assert_eq!(node.user_count(), 2);
         shout(&mut a, "still here", 1).await;
         assert_eq!(
@@ -362,10 +360,10 @@ mod reload {
         let mut b = join(&addr, &User::new(), Arch::Shout).await;
 
         assert!(
-            node.reload(settings().with_userid_format_rule("("), "x")
+            node.reload(settings().with_userid_format_rule("("))
                 .is_err()
         );
-        assert!(node.reload(settings().with_timeout(0), "x").is_err());
+        assert!(node.reload(settings().with_timeout(0)).is_err());
         assert_eq!(node.user_count(), 2);
         shout(&mut a, "unaffected", 1).await;
         assert_eq!(
@@ -384,7 +382,6 @@ mod reload {
             settings()
                 .with_userid_format_rule("^[a-z]{3}$")
                 .with_max_message_length(4),
-            DEFAULT_RELOAD_NOTICE,
         )
         .unwrap();
         eventually("the old user to be gone", || node.user_count() == 0).await;
@@ -399,7 +396,7 @@ mod reload {
         let mut a = join(&addr, &User::new().change_id("abc".into()), Arch::Shout).await;
         let mut b = join(&addr, &User::new().change_id("def".into()), Arch::Shout).await;
         shout(&mut a, "too long now", 1).await;
-        assert!(recv_denial(&mut a).await.contains("max_message_length"));
+        assert_eq!(recv_denial(&mut a).await, lib::DenialReason::MessageTooLong);
         shout(&mut a, "ok", 2).await;
         assert_eq!(
             text_of(&recv_delivery(&mut b).await.encrypted_message),
@@ -411,8 +408,7 @@ mod reload {
     async fn the_rate_limit_changes_without_forgetting_nobody() {
         let (node, addr) = start(settings()).await;
         let mut a = join(&addr, &User::new(), Arch::Shout).await;
-        node.reload(settings().with_rate_limit(60), DEFAULT_RELOAD_NOTICE)
-            .unwrap();
+        node.reload(settings().with_rate_limit(60)).unwrap();
         let _ = disconnect_reason(&mut a).await;
         eventually("a to be gone", || node.user_count() == 0).await;
 
@@ -421,6 +417,9 @@ mod reload {
         shout(&mut a, "one", 1).await;
         let _ = recv_delivery(&mut b).await;
         shout(&mut a, "two", 2).await;
-        assert!(recv_denial(&mut a).await.contains("Rate limit"));
+        assert_eq!(
+            recv_denial(&mut a).await,
+            lib::DenialReason::RateLimitExceeded
+        );
     }
 }

@@ -131,7 +131,10 @@ mod node_handshake_failure_tests {
         ));
         send_message(&mut stream, &handshake).await.unwrap();
 
-        assert!(recv_denial(&mut stream).await.contains("mismatched"));
+        assert_eq!(
+            recv_denial(&mut stream).await,
+            lib::DenialReason::NodeAndClientVersionMismatch
+        );
     }
 
     /// if the server doesn't support such type, it answers with its supported types
@@ -160,7 +163,7 @@ mod node_handshake_failure_tests {
         let Message::NodeMessage(NodeMessage::Denial(denial)) = answer else {
             panic!("expected a denial, got {answer:?}");
         };
-        assert!(denial.reason().contains("userid_format_rule"));
+        assert_eq!(denial.reason(), lib::DenialReason::UserIDBreaksFormatRule);
         // and the connection is over
         assert!(recv_message(&mut stream).await.is_err());
     }

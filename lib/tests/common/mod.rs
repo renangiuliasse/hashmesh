@@ -78,7 +78,7 @@ pub async fn recv_delivery(stream: &mut TcpStream) -> DeliveredPayload {
     }
 }
 
-pub async fn recv_denial(stream: &mut TcpStream) -> String {
+pub async fn recv_denial(stream: &mut TcpStream) -> lib::DenialReason {
     match recv(stream).await {
         Message::NodeMessage(NodeMessage::Denial(denial)) => denial.reason,
         other => panic!("expected a denial, got {other:?}"),

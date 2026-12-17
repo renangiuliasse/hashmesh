@@ -141,21 +141,82 @@ impl Ping {
     }
 }
 
+/// Why a peer denied or ended something. Every reason is a plain variant, so it costs a byte on the wire and the
+/// receiver decides how to word it.
+#[derive(Debug, Archive, Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
+#[rkyv(compare(PartialEq), derive(Debug))]
+pub enum DenialReason {
+    Impossible, // for empty fields, unknown operations, etc.
+    NodeAndClientVersionMismatch,
+    EmptyUserID,
+    UserIDHasDataAfterPadding,
+    UserIDNotPrintableAscii,
+    UserIDBreaksFormatRule,
+    NodeInvalidUserIDFormatRule,
+    UserIDAlreadyConnected,
+    NodeFull,
+    EmptyMessage,
+    MessageTooLong,
+    MessageToSelf,
+    RateLimitExceeded,
+    UnexpectedMessage,
+    TooManyInvalidMessages,
+    /// The Node reloaded its settings and ended the session. Users have to reconnect.
+    NodeSettingsChanged,
+    NodeVersionMismatch,
+    NodeTypeMismatch,
+    PeerVersionMismatch,
+}
+
+impl Display for DenialReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            DenialReason::Impossible => "Impossible",
+            DenialReason::NodeAndClientVersionMismatch => {
+                "Software version of this Node and the client is mismatched"
+            }
+            DenialReason::EmptyUserID => "User ID is empty",
+            DenialReason::UserIDHasDataAfterPadding => "User ID has data after its padding",
+            DenialReason::UserIDNotPrintableAscii => "User ID must be printable ASCII",
+            DenialReason::UserIDBreaksFormatRule => {
+                "User ID doesn't follow this Node's userid_format_rule"
+            }
+            DenialReason::NodeInvalidUserIDFormatRule => {
+                "This Node has an invalid userid_format_rule"
+            }
+            DenialReason::UserIDAlreadyConnected => "A user with this ID is already connected",
+            DenialReason::NodeFull => "This Node is full",
+            DenialReason::EmptyMessage => "Empty message",
+            DenialReason::MessageTooLong => "Message is longer than this Node's max_message_length",
+            DenialReason::MessageToSelf => "Can't send a message to yourself",
+            DenialReason::RateLimitExceeded => "Rate limit exceeded",
+            DenialReason::UnexpectedMessage => "Unexpected message",
+            DenialReason::TooManyInvalidMessages => "Too many invalid messages",
+            DenialReason::NodeSettingsChanged => {
+                "Node changed its settings/rules. Please reconnect"
+            }
+            DenialReason::NodeVersionMismatch => {
+                "Software version of this Node and the pairing one is mismatched"
+            }
+            DenialReason::NodeTypeMismatch => "Nodes of different types can't pair",
+            DenialReason::PeerVersionMismatch => "Peer's software version is mismatched",
+        })
+    }
+}
+
 /// The "reason" of a denial or failure. Peers may also deny by simply saying nothing (closing the connection).
 #[derive(Archive, Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[rkyv(compare(PartialEq), derive(Debug))]
 pub struct DenialReasonMessage {
-    pub reason: String,
+    pub reason: DenialReason,
 }
 impl DenialReasonMessage {
-    pub fn new(reason: impl Into<String>) -> Self {
-        DenialReasonMessage {
-            reason: reason.into(),
-        }
+    pub fn new(reason: DenialReason) -> Self {
+        DenialReasonMessage { reason }
     }
 
-    pub fn reason(&self) -> &str {
-        &self.reason
+    pub fn reason(&self) -> DenialReason {
+        self.reason
     }
 }
 impl Display for DenialReasonMessage {

@@ -3,7 +3,10 @@ use gpui_kit::{
     base::input::{InputEvent, InputState},
     component::{WindowExt, notification::Notification},
 };
-use lib::client::{User, gpg};
+use lib::{
+    DenialReason,
+    client::{User, gpg},
+};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::{
@@ -434,6 +437,25 @@ impl Workspace {
                 }
                 self.persist();
             }
+            Event::NodeRefused(id, denial) => {
+                let reasons = [
+                    DenialReason::NodeInvalidUserIDFormatRule,
+                    DenialReason::MessageTooLong,
+                    DenialReason::MessageToSelf,
+                ];
+
+                if !reasons.iter().any(|reason| matches!(denial.reason, reason)) {
+                    return;
+                }
+
+                if let Some(conn) = self.conn_mut(id) {
+                    if let Some(mut bubble) = conn.chat.pop() {
+                        bubble.node_refused = true;
+                        conn.chat.push(bubble);
+                    }
+                    cx.notify();
+                }
+            }
         }
     }
 
@@ -705,6 +727,7 @@ impl Workspace {
                     text,
                     mine: true,
                     verified: true,
+                    node_refused: false,
                     to,
                     secure: Secure::Plain,
                 });
@@ -725,6 +748,7 @@ impl Workspace {
                 text: text.clone(),
                 mine: true,
                 verified: true,
+                node_refused: false,
                 to,
                 secure: Secure::Working,
             });

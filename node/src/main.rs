@@ -7,8 +7,7 @@ use tokio::net::{TcpListener, UdpSocket};
 use lib::{
     NodePossibleArchitecture,
     node::{
-        DEFAULT_RELOAD_NOTICE, NodeSettings, log::NodeLog, neighbour::NeighbourNode,
-        serve_ping_logged, shout::ShoutNode,
+        NodeSettings, log::NodeLog, neighbour::NeighbourNode, serve_ping_logged, shout::ShoutNode,
     },
 };
 
@@ -30,8 +29,6 @@ struct ConfigFile {
     pair: Vec<String>,
     /// Log connections, handshakes, pings and ID changes to stdout.
     verbose: Option<bool>,
-    /// What users are told when a reload of the settings disconnects them.
-    reload_notice: Option<String>,
 }
 impl ConfigFile {
     fn load(path: &PathBuf) -> Result<Self, Error> {
@@ -98,7 +95,6 @@ struct Resolved {
     settings: NodeSettings,
     pair: Vec<String>,
     verbose: bool,
-    notice: String,
 }
 
 impl Args {
@@ -163,9 +159,6 @@ impl Args {
             settings,
             pair,
             verbose: self.verbose || file.verbose.unwrap_or(false),
-            notice: file
-                .reload_notice
-                .unwrap_or_else(|| DEFAULT_RELOAD_NOTICE.to_string()),
         })
     }
 }
@@ -197,10 +190,10 @@ impl Running {
         }
     }
 
-    fn reload(&self, settings: NodeSettings, notice: &str) -> Result<bool, Error> {
+    fn reload(&self, settings: NodeSettings) -> Result<bool, Error> {
         match self {
-            Running::Shout(node) => node.reload(settings, notice),
-            Running::Neighbour(node) => node.reload(settings, notice),
+            Running::Shout(node) => node.reload(settings),
+            Running::Neighbour(node) => node.reload(settings),
         }
     }
 }
@@ -255,7 +248,7 @@ fn reload_on_sighup(args: Arc<Args>, running: Running, started: Resolved) {
                 log.info(format_args!("verbose logging on"));
             }
 
-            match running.reload(new.settings, &new.notice) {
+            match running.reload(new.settings) {
                 Ok(true) => println!("reloaded the settings, users were disconnected"),
                 Ok(false) => println!("reloaded, the settings did not change"),
                 Err(e) => eprintln!("reload failed, keeping the current settings: {e}"),

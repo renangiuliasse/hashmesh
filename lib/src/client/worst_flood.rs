@@ -26,7 +26,7 @@ use tokio::{
 };
 
 use crate::{
-    ClientPossibleArchitecture, DenialReasonMessage, Message, SoftwareVersion,
+    ClientPossibleArchitecture, DenialReason, DenialReasonMessage, Message, SoftwareVersion,
     client::{
         ClientMessage, User,
         p2p::{EncryptedMessage, MAC, UserID},
@@ -82,7 +82,7 @@ pub struct FieldsRequest {
 /// Answers a [FieldsRequest], given the fields we `supported` (can provide) and the ones we `wanted` (ask back).
 /// - the answer's `missing_fields` are the asked fields we can't provide
 /// - the answer's `asking_fields` are the ones we want from the peer
-/// - when something is asked and we can provide none of it, we simply say "no" ([DenialReasonMessage])
+/// - when something is asked and we can provide none of it, we simply say "impossible" ([DenialReasonMessage])
 pub fn answer_fields_request(
     request: &FieldsRequest,
     supported: &[String],
@@ -94,7 +94,7 @@ pub fn answer_fields_request(
         .partition(|field| supported.contains(field));
 
     if !request.asking_fields.is_empty() && provided.is_empty() {
-        return Err(DenialReasonMessage::new("no"));
+        return Err(DenialReasonMessage::new(DenialReason::Impossible));
     }
 
     Ok(FieldsRequest {
@@ -124,7 +124,7 @@ pub enum FloodEvent {
     /// A paired user answered one of our requests saying no.
     FieldsDenied {
         from: UserID,
-        reason: String,
+        reason: DenialReason,
     },
 }
 
