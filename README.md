@@ -79,10 +79,6 @@ Navigate to the `lib/` folder of the HashMesh repository and use Cargo:
 cargo build --relase
 ```
 
-### Integrating with Flutter (FFI)
-The `lib` Rust crate will be compiled as a native library (e.g., `.so`, `.dylib`, `.dll`) and linked into the Flutter application. Tools 
-like `flutter_rust_bridge` can simplify this process significantly.
-
 ### Running the Application
 The `client/` folder holds a desktop client built with [GPUI](https://gpui.rs). It talks to every architecture of the
 library (P2P, WorstFlood, Shout and Neighbour) and is left out of the default workspace members, so `cargo build`
